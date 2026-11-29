@@ -800,7 +800,7 @@ Four consecutive jobs on one build produced **4, 9, 5 and 1 failures in 60**, wi
 the gate going pass, fail, pass, pass. That sequence is the clearest statement of
 the problem in this document: the gating lane's verdict tracked runner luck, not a
 change in the software. (These are earlier heads than `60fee68`, which remains a
-historical successful run; the per-run samples continue in §12–§19.)
+historical successful run; the per-run samples continue in §12–§20.)
 
 Both jobs ran the same build. The second failed the gate at **2 of 5** — three
 repetitions were lost to the warmup — and its diagnostic recorded **nine**
@@ -864,11 +864,11 @@ deliberately, with these numbers in hand.
 
 ---
 
-## 14. HISTORICAL CI snapshot — `0e269ff` (superseded; see §19 for the current head)
+## 14. HISTORICAL CI snapshot — `0e269ff` (superseded; see §20 for the current head)
 
 > **This section is a historical snapshot of commit `0e269ff` only.** It is kept
 > because the failure it records is real and may recur. **It does not describe the
-> current state of PR #309.** The current head is `f1515b0` — see §19.
+> current state of PR #309.** The current head is `371b89c` — see §20.
 
 | check (on `0e269ff`) | verdict | note |
 |---|---|---|
@@ -916,10 +916,10 @@ reading of an intermittent defect: one occurrence, not a standing red check.
 
 ---
 
-## 15. Verification snapshot — head `ecbc40d` (superseded; see §19)
+## 15. Verification snapshot — head `ecbc40d` (superseded; see §20)
 
 > **Snapshot of `ecbc40d` only.** It was the current head when written and is kept
-> because it was independently verified. **It is not the current head**; see §19
+> because it was independently verified. **It is not the current head**; see §20
 > for the current head and its check results.
 
 Base `98b8e81`. Head **`ecbc40d7050ddd287b9107d2d019a0400a015e48`**. Verified twice —
@@ -1028,7 +1028,7 @@ required checks passed. This revision, `639e4d5`, changed **only** the test file
 and this report, so CI re-ran. Its results are recorded here, as they happened.
 
 > **Superseded.** This section records one head's CI outcome, not the PR's current
-> state. See §19 for the current head.
+> state. See §20 for the current head.
 
 | check | verdict | job |
 |---|---|---|
@@ -1087,11 +1087,11 @@ a product decision rather than a bug fix.
 
 ---
 
-## 17. HISTORICAL check state — head `421c1a6` (superseded; see §19)
+## 17. HISTORICAL check state — head `421c1a6` (superseded; see §20)
 
 > **Snapshot of `421c1a6` only.** It is kept because the run is the cleanest
 > packaged result in this document and worth citing. **It is not the current head**;
-> see §19 for the current head.
+> see §20 for the current head.
 
 This commit's CI re-ran after §16, and all five required checks passed.
 
@@ -1136,16 +1136,16 @@ scenario passes often, the gate tracks runner luck, and **a genuine missed
 deadline still stops playback and remains a DAW reliability risk** (§4).
 
 No production code is changed by this PR at any commit. The only files it touches
-are `src/audio/nativeVst3DeadlineLatch.test.ts` and this report. (§19 records the
+are `src/audio/nativeVst3DeadlineLatch.test.ts` and this report. (§20 records the
 current head.)
 
 ---
 
 ## 18. HISTORICAL check state — head `60fee68` (all five passed; superseded)
 
-> **Historical successful snapshot of `60fee68` only.** It is kept because it is the
-> last head whose five required checks all passed. **It is not the current head.**
-> `f1515b0` is — see §19 for its actual result.
+> **Historical successful snapshot of `60fee68` only.** It is kept because it is one of
+> the heads whose five required checks all passed. **It is not the current head.**
+> `371b89c` is — see §20. (§19 records the head that followed this one.)
 
 Base `98b8e81b8536d0fc16b1910fa2f7f381fc6ed8db`.
 Head **`60fee683f589139dd69b9af79890533d9879b8d5`**.
@@ -1218,10 +1218,11 @@ reliability risk which this PR makes diagnosable and does not remove.
 
 ---
 
-## 19. CURRENT check state — head `f1515b0` (4 of 5 required checks pass)
+## 19. HISTORICAL check state — head f1515b0 (4 of 5 required checks pass; superseded)
 
-**This is the current head of PR #309.** §18 and everything before it record earlier
-heads and do not describe the PR's current status.
+> **Historical snapshot of `f1515b0` only.** It is kept because its `windows-package`
+> failure is real evidence of the intermittency §12 documents. **It is not the current
+> PR head**; `371b89c` is — see §20 for the current status.
 
 Base `98b8e81b8536d0fc16b1910fa2f7f381fc6ed8db`.
 Head **`f1515b0fefbe4e9be3c5f4dc0f7f673259f625f5`**.
@@ -1261,12 +1262,13 @@ is wording. Stripping comments and string literals from
 to `60fee68`, and the PR changes no production code at any commit. The packaged
 gate has now produced, on this same build with no behavioural change: pass
 (`421c1a6`), pass (`60fee68`), fail (`639e4d5`, gate 1/5), fail (`f1515b0`, gate
-2/5). That is the intermittency §12 documents, observed once more on the current
-head. It is reported here as a failure, not explained away.
+2/5), pass (`371b89c`, gate 5/5). That is the intermittency §12 documents, observed
+once more on this head. It is reported here as a failure, not explained away, and
+the later pass on identical executable code does not retract it.
 
 ### What the tests prove, stated without overreach
 
-Unchanged from §18, and restated here so the current head carries its own account.
+Unchanged from §18, and restated here so this head carries its own account.
 Tests 1–9 evaluate the shipped worklet source in a sandbox. **Test 10 does not
 connect a worklet to the runtime**: it captures the shipped worklet's real
 `{type:'failure', reason}` text in that sandbox, then **injects a message of the same
@@ -1297,3 +1299,73 @@ plug-in-related, host, driver or system effect.
 **Unresolved** — whether comparable misses occur on ordinary user systems. If they
 do, a genuine missed deadline still stops playback, and that remains a DAW
 reliability risk which this PR makes diagnosable and does not remove.
+
+---
+
+## 20. CURRENT check state — head `371b89c` (all five required checks pass)
+
+**This is the current head of PR #309.** §19 and everything before it record earlier
+heads and do not describe the PR's current status.
+
+Base `98b8e81b8536d0fc16b1910fa2f7f381fc6ed8db`.
+Head **`371b89c5a117715057c91d98b542cc97652b9076`**.
+
+This head changes **one file** — this report. `src/audio/nativeVst3DeadlineLatch.test.ts`
+is byte-identical to `371b89c`'s parent `f1515b0`, so no executable test logic differs
+between them.
+
+| required check | verdict | duration |
+|---|---|---|
+| `verify` (Apex Studio CI) | **pass** | 9 m 49 s |
+| `audio-tests` (Audio Validation) | **pass** | 9 m 14 s |
+| `Native DSP (ubuntu-latest)` | **pass** | 8 m 04 s |
+| `Native DSP (windows-latest)` | **pass** | 19 m 23 s |
+| `windows-package` (Desktop Validation) | **pass** | 59 m 27 s |
+
+**All five required checks pass.**
+
+Within `windows-package`:
+
+- Step **19** (packaged native VST3 + live input coexistence acceptance) **PASS**,
+  gate **5 of 5** — per-repetition verdicts `PPPPP`, `deadlineMisses=0`.
+- Step **21** (cold-start deadline diagnostic) **PASS** as a **non-gating** step.
+- Step **23** (packaged editor acceptance through the packaged application) **PASS**.
+- Steps 17, 25 and 27 also PASS.
+
+### The green gate and the 58/60 diagnostic are different results
+
+The gating coexistence lane passed 5 of 5. In a **separate, non-gating** step on the
+same job, the 60-repetition cold-start diagnostic recorded **58/60**
+(`perRepetitionVerdicts` with failures at repetitions 39 and 55). The gate's green
+verdict therefore does **not** mean the survey found no misses — it found two, and
+the workflow is configured so that they do not fail the build.
+
+This is not a contradiction; it is the §12 pattern in miniature. The gate samples
+five repetitions and the survey samples sixty, so they answer different questions.
+Neither result is evidence that the underlying behaviour changed: the executable code
+in those repetitions is identical to `f1515b0` (§19, gate 2/5 on the same build) and
+to `421c1a6` and `60fee68` (§17, §18, both 5/5). The packaged gate's record across
+identical executable code is now pass, pass, fail, fail, pass — the intermittency is
+real in both directions.
+
+### What is not claimed
+
+**The underlying reliability risk is not fixed.** This PR adds diagnostics; it does
+not remove the intermittent real-time deadline miss, does not change the deadline
+guard, and does not relax any threshold. A genuine missed deadline still latches the
+fail-closed guard and stops playback rather than replaying stale PCM, and that
+remains a DAW reliability risk on ordinary user systems — which stay **unverified**,
+because this evidence comes from a fake capture fixture, a deterministic insert
+buffer and a hosted Windows runner, not from physical hardware.
+
+The proven / supported-but-not-isolated / unresolved split in §18 stands unchanged for
+this head, as do the test-scope limitations stated there and repeated in §19: bridge
+processing is mocked, the process request and failure message are injected directly,
+the `AudioWorkletNode` port is mocked, `audioEngine.stop()` is recorded rather than
+exercised end-to-end, and the packaged application is not exercised by the unit
+tests.
+
+**Preserved historical evidence.** The packaged failures on `639e4d5` and `f1515b0`
+(§16, §19), the `0e269ff` and `ecbc40d` snapshots (§14, §15) and the per-run
+spread in §12–§13 remain in this document exactly as recorded. A later passing run
+does not erase an earlier failure, and none of those sections has been rewritten.
