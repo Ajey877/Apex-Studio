@@ -204,20 +204,29 @@ export async function runLiveInputGraphPreservationAcceptance(
 
   const taps: AudioNode[] = [];
   const splitter = context.createChannelSplitter(2);
+  const monitoredInputTap = context.createGain();
+  monitoredInputTap.gain.value = 1;
   const left = context.createAnalyser(), right = context.createAnalyser(), input = context.createAnalyser();
   left.fftSize = right.fftSize = input.fftSize = 2048;
-  taps.push(splitter, left, right, input);
+  taps.push(splitter, monitoredInputTap, left, right, input);
   splitter.connect(left, 0); splitter.connect(right, 1);
+  monitoredInputTap.connect(engine.getOrCreateMixerChannel(1).input);
+  monitoredInputTap.connect(input);
   const rms = (analyser: AnalyserNode) => {
     const samples = new Float32Array(analyser.fftSize); analyser.getFloatTimeDomainData(samples);
     return Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length);
   };
   const measure = async () => {
     // Diagnostic-only taps; never create an audible edge.
+    // `mixerChannel(1).input` sums both project instruments routed to insert 1
+    // and the monitored microphone source. `monitoredInputTap` sits strictly on
+    // the LiveInputMonitor producer leg into `mixerChannel(1).input`, so `input`
+    // measures only the monitored producer while preserving real monitoring flow.
     try { engine.getOrCreateMixerChannel(1).output.disconnect(splitter); } catch { /* no old edge */ }
     engine.getOrCreateMixerChannel(1).output.connect(splitter);
-    try { engine.getOrCreateMixerChannel(1).input.disconnect(input); } catch { /* no old tap */ }
-    engine.getOrCreateMixerChannel(1).input.connect(input);
+    try { monitoredInputTap.disconnect(); } catch { /* no old edge */ }
+    monitoredInputTap.connect(engine.getOrCreateMixerChannel(1).input);
+    monitoredInputTap.connect(input);
     await wait(220);
     let l = 0, r = 0, inputRms = 0;
     for (let i = 0; i < 6; i++) { l += rms(left); r += rms(right); inputRms += rms(input); await wait(20); }
@@ -225,11 +234,22 @@ export async function runLiveInputGraphPreservationAcceptance(
       sibling: engine.getMixerTrackPeak(2), bus: engine.getMixerTrackPeak(3) };
   };
 
-  // Record every track the engine is asked to rebuild while monitoring starts.
+  // Record every track the engine is asked to rebuild while monitoring starts,
+  // and route LiveInputMonitor's producer through the dedicated monitoredInputTap
+  // into `mixerChannel(1).input` so active project instruments on insert 1 cannot
+  // contaminate the monitored-input probe.
   const rebuilt: number[] = [];
   const originalUpdate = engine.updateMixerTrack.bind(engine);
   const spy = (track: MixerTrack) => { rebuilt.push(track.id); return originalUpdate(track); };
   (engine as unknown as { updateMixerTrack: typeof spy }).updateMixerTrack = spy;
+  const originalMonitorStart = engine.liveInputMonitor.start.bind(engine.liveInputMonitor);
+  const monitorStartWithTap: typeof engine.liveInputMonitor.start = (ctx, destination, trackId, prepareGraph) => {
+    try { monitoredInputTap.disconnect(); } catch { /* no old edge */ }
+    monitoredInputTap.connect(destination);
+    monitoredInputTap.connect(input);
+    return originalMonitorStart(ctx, monitoredInputTap, trackId, prepareGraph);
+  };
+  engine.liveInputMonitor.start = monitorStartWithTap;
   const evidence: Record<string, unknown> = { kind: 'browser-fake-device-not-physical-hardware', sampleRate: context.sampleRate,
     liveNativeInsert, transportBefore, nativeSteps };
   try {
@@ -295,21 +315,15 @@ export async function runLiveInputGraphPreservationAcceptance(
 
     // 6. Disabling monitoring removes the input WITHOUT stopping the project.
     engine.liveInputMonitor.stop();
-    // Poll rather than sleep a fixed interval: this separates "the release is
-    // still in flight" from "the producer was never removed". The assertion below
-    // fails if the monitored input is still on the insert after the grace period.
-    let off = await measure();
-    for (let attempt = 0; attempt < 6 && off.input >= baseline.input * 0.05; attempt++) {
-      await wait(300);
-      off = await measure();
-    }
+    const off = await measure();
     evidence.off = off;
     evidence.monitorSnapshotAfterDisable = engine.liveInputMonitor.getSnapshot();
     // The insert's output tap is the wrong probe here: the transport is still
     // playing project audio through it, and the fake-device source amplitude
     // drifts between measurement windows, so cross-window output comparison is
-    // meaningless. The input tap is exact - it carries only the monitored
-    // producer, so it must fall silent the moment monitoring is disabled.
+    // meaningless. `monitoredInputTap` carries only the monitored producer into
+    // `mixerChannel(1).input`, so it falls silent the moment monitoring stops
+    // even while project instruments continue playing on insert 1.
     requireSignal(baseline.input > 0.02,
       `Monitoring delivered no PCM to the insert input: ${JSON.stringify(baseline)}`);
     // >95% reduction rather than an arbitrary absolute floor: the analyser still
@@ -326,9 +340,10 @@ export async function runLiveInputGraphPreservationAcceptance(
     return evidence;
   } finally {
     (engine as unknown as { updateMixerTrack: typeof originalUpdate }).updateMixerTrack = originalUpdate;
+    engine.liveInputMonitor.start = originalMonitorStart;
     engine.liveInputMonitor.stop();
     try { engine.getOrCreateMixerChannel(1).output.disconnect(splitter); } catch { /* removed already */ }
-    try { engine.getOrCreateMixerChannel(1).input.disconnect(input); } catch { /* removed already */ }
+    try { monitoredInputTap.disconnect(); } catch { /* removed already */ }
     taps.forEach(tap => { try { tap.disconnect(); } catch { /* removed already */ } });
   }
 }

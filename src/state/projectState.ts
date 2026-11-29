@@ -11,6 +11,7 @@ import { normalizeWavetableParameters } from '../audio/wavetableTables';
 import { normalizeSidechainSettings } from '../audio/sidechainCompression';
 import { normalizeChannelMidiOutputRouting } from '../audio/midiOutputScheduler';
 import { normalizeAutomationModes } from '../audio/automationRecording';
+import { MixerRoutingGraph } from '../audio/mixerRouting';
 
 /**
  * Phase 79: default Gross Beat gate state used when the persisted project has
@@ -338,26 +339,43 @@ const clamp01 = (n: number): number => Math.max(0, Math.min(1, n));
 
 /**
  * Normalizes mixer routing references at the project-state boundary.
- * Master (0) is always valid; every other target must be an existing mixer track.
- * Valid routes are preserved; malformed or stale references fall back to Master.
+ * Master (0) is always valid; every other target must be an existing mixer track
+ * that does not self-route or introduce a routing cycle.
+ * Valid routes are preserved; malformed, stale, self-routed, or cyclic references
+ * fall back to Master (0).
  */
 export const normalizeMixerRoutingReferences = (project: ProjectState): ProjectState => {
   const mixerTrackIds = new Set(project.mixerTracks.map(track => track.id));
+  const routingGraph = new MixerRoutingGraph(0);
+  let changed = false;
   const mixerTracks = project.mixerTracks.map(track => {
+    if (track.id === 0) {
+      if (track.routingTargetId === undefined || track.routingTargetId === 0) return track;
+      changed = true;
+      return { ...track, routingTargetId: 0 };
+    }
+
     const targetId = track.routingTargetId;
-    const normalizedTargetId =
+    let normalizedTargetId =
       targetId === undefined || targetId === 0
         ? 0
         : Number.isInteger(targetId) && mixerTrackIds.has(targetId)
           ? targetId
           : 0;
 
-    return track.routingTargetId === normalizedTargetId
-      ? track
-      : { ...track, routingTargetId: normalizedTargetId };
+    if (normalizedTargetId !== 0 && !routingGraph.setRoute(track.id, normalizedTargetId).valid) {
+      normalizedTargetId = 0;
+    }
+    if (normalizedTargetId === 0) {
+      routingGraph.setRoute(track.id, 0);
+    }
+
+    if (track.routingTargetId === normalizedTargetId) return track;
+    changed = true;
+    return { ...track, routingTargetId: normalizedTargetId };
   });
 
-  return mixerTracks === project.mixerTracks ? project : { ...project, mixerTracks };
+  return changed ? { ...project, mixerTracks } : project;
 };
 const assertArrayOfRecords = (value: unknown, label: string, validator?: (entry: Record<string, unknown>) => boolean): void => {
   if (!Array.isArray(value)) throw new Error(`Invalid project file: ${label} must be an array.`);

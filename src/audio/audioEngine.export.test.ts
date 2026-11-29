@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import * as RealWebAudio from 'web-audio-engine';
 import { audioEngine } from './audioEngine';
 import type { Channel, PlaylistClip, MixerTrack } from '../types/daw';
 
@@ -1191,6 +1192,213 @@ describe('Phase 3A: Render Architecture & Audio Fidelity', () => {
       );
 
       audioEngine.setProjectSampleBufferOwnership([]);
+    });
+
+    it('Phase 14: muted, attenuated, panned, and solo-suppressed mixer tracks initialize at sample 0 without Bar-0 startup leak', async () => {
+      const prevAudioCtx = (globalThis as any).AudioContext;
+      const prevOfflineCtx = (globalThis as any).OfflineAudioContext;
+      (globalThis as any).AudioContext = RealWebAudio.AudioContext;
+      (globalThis as any).OfflineAudioContext = RealWebAudio.OfflineAudioContext;
+      try {
+        const seedCtx = new RealWebAudio.OfflineAudioContext(2, 4800, 48000);
+        const pcm = seedCtx.createBuffer(2, 4800, 48000);
+        for (let i = 0; i < 4800; i++) {
+          pcm.getChannelData(0)[i] = 0.8;
+          pcm.getChannelData(1)[i] = 0.8;
+        }
+        audioEngine.setSampleBuffer('phase14-bar0-pcm', pcm as unknown as AudioBuffer);
+
+        const ch: Channel = {
+          ...synthChannel,
+          id: 'ch-phase14-bar0',
+          name: 'Bar0 Source',
+          instrumentType: 'sampler',
+          sampleUrl: 'phase14-bar0-pcm',
+          color: '#10b981',
+          volume: 1,
+          pan: 0,
+          pitch: 0,
+          mute: false,
+          solo: false,
+          steps: [],
+          notes: [],
+          mixerTrackId: 1,
+        };
+        const clip: PlaylistClip = {
+          id: 'clip-phase14-bar0',
+          name: 'Bar0 Clip',
+          trackIndex: 0,
+          startBar: 0,
+          lengthBars: 1,
+          type: 'audio',
+          audioBufferId: 'phase14-bar0-pcm',
+          channelId: ch.id,
+          color: '#10b981',
+        };
+        const baseTracks: MixerTrack[] = [
+          { id: 0, name: 'Master', volume: 1, pan: 0, mute: false, solo: false, color: '#fff', peakL: 0, peakR: 0, fxSlots: [] },
+          { id: 1, name: 'Insert 1', volume: 1, pan: 0, mute: false, solo: false, color: '#10b981', peakL: 0, peakR: 0, fxSlots: [] },
+          { id: 2, name: 'Insert 2', volume: 1, pan: 0, mute: false, solo: false, color: '#3b82f6', peakL: 0, peakR: 0, fxSlots: [] },
+        ];
+        const maxAbs = (buf: AudioBuffer, chIdx = 0): number => {
+          const data = buf.getChannelData(chIdx);
+          let peak = 0;
+          for (let i = 0; i < data.length; i++) {
+            const abs = Math.abs(data[i]);
+            if (abs > peak) peak = abs;
+          }
+          return peak;
+        };
+
+        const mutedTracks = baseTracks.map(t => (t.id === 1 ? { ...t, mute: true } : t));
+        const mutedMaster = await audioEngine.renderTimelineOffline(
+          [ch], [clip], mutedTracks, 120, 1, 48000, false, 'song', undefined, undefined, undefined, 0, undefined, 'master'
+        );
+        const mutedPreMaster = await audioEngine.renderTimelineOffline(
+          [ch], [clip], mutedTracks, 120, 1, 48000, false, 'song', undefined, undefined, undefined, 0, undefined, 'pre-master'
+        );
+        assert.equal(maxAbs(mutedMaster, 0), 0, 'Muted track at Bar 0 must produce 0 peak on master render');
+        assert.equal(maxAbs(mutedPreMaster, 0), 0, 'Muted track at Bar 0 must produce 0 peak on pre-master render');
+
+        const unitRender = await audioEngine.renderTimelineOffline(
+          [ch], [clip], baseTracks, 120, 1, 48000, false, 'song', undefined, undefined, undefined, 0, undefined, 'pre-master'
+        );
+        const quarterTracks = baseTracks.map(t => (t.id === 1 ? { ...t, volume: 0.25 } : t));
+        const quarterRender = await audioEngine.renderTimelineOffline(
+          [ch], [clip], quarterTracks, 120, 1, 48000, false, 'song', undefined, undefined, undefined, 0, undefined, 'pre-master'
+        );
+        assert.ok(Math.abs(quarterRender.getChannelData(0)[0] / unitRender.getChannelData(0)[0] - 0.25) < 1e-6);
+        assert.ok(Math.abs(maxAbs(quarterRender, 0) / maxAbs(unitRender, 0) - 0.25) < 1e-6);
+
+        const soloOtherTracks = baseTracks.map(t => (t.id === 2 ? { ...t, solo: true } : t));
+        const soloSuppressedRender = await audioEngine.renderTimelineOffline(
+          [ch], [clip], soloOtherTracks, 120, 1, 48000, false, 'song', undefined, undefined, undefined, 0, undefined, 'pre-master'
+        );
+        assert.equal(maxAbs(soloSuppressedRender, 0), 0, 'Solo-suppressed track at Bar 0 must produce 0 peak');
+
+        const panLeftTracks = baseTracks.map(t => (t.id === 1 ? { ...t, pan: -1 } : t));
+        const panLeftRender = await audioEngine.renderTimelineOffline(
+          [ch], [clip], panLeftTracks, 120, 1, 48000, false, 'song', undefined, undefined, undefined, 0, undefined, 'pre-master'
+        );
+        assert.equal(maxAbs(panLeftRender, 1), 0, 'Hard-left panned track at Bar 0 must not leak into right channel');
+        assert.ok(maxAbs(panLeftRender, 0) > 0.5, 'Hard-left panned track at Bar 0 must render on left channel');
+      } finally {
+        (globalThis as any).AudioContext = prevAudioCtx;
+        (globalThis as any).OfflineAudioContext = prevOfflineCtx;
+      }
+    });
+
+    it('Phase 14: stem export with wet aux return registers DUMMY_SILENT_ID before routing sync and prevents dry Bar-0 leak', async () => {
+      const prevAudioCtx = (globalThis as any).AudioContext;
+      const prevOfflineCtx = (globalThis as any).OfflineAudioContext;
+      (globalThis as any).AudioContext = RealWebAudio.AudioContext;
+      (globalThis as any).OfflineAudioContext = RealWebAudio.OfflineAudioContext;
+      const consoleErrors: unknown[][] = [];
+      const origConsoleError = console.error;
+      console.error = (...args: unknown[]) => {
+        consoleErrors.push(args);
+      };
+      try {
+        const seedCtx = new RealWebAudio.OfflineAudioContext(2, 4800, 48000);
+        const pcm = seedCtx.createBuffer(2, 4800, 48000);
+        for (let i = 0; i < 4800; i++) {
+          pcm.getChannelData(0)[i] = 0.8;
+          pcm.getChannelData(1)[i] = 0.8;
+        }
+        audioEngine.setSampleBuffer('phase14-stem-pcm', pcm as unknown as AudioBuffer);
+
+        const ch: Channel = {
+          ...synthChannel,
+          id: 'ch-phase14-stem',
+          name: 'Dry Stem Source',
+          instrumentType: 'sampler',
+          sampleUrl: 'phase14-stem-pcm',
+          color: '#10b981',
+          volume: 1,
+          pan: 0,
+          pitch: 0,
+          mute: false,
+          solo: false,
+          steps: [],
+          notes: [],
+          mixerTrackId: 1,
+        };
+        const clip: PlaylistClip = {
+          id: 'clip-phase14-stem',
+          name: 'Stem Clip',
+          trackIndex: 0,
+          startBar: 0,
+          lengthBars: 1,
+          type: 'audio',
+          audioBufferId: 'phase14-stem-pcm',
+          channelId: ch.id,
+          color: '#10b981',
+        };
+        // Source track 1 has an active aux send to Aux Return track 6, but Aux Return 6 is muted (volume: 0, mute: true).
+        // The wet stem for Aux Return 6 routes track 1's dry path to DUMMY_SILENT_ID (9999); with Aux 6 muted,
+        // the wet stem must be completely silent (0 dry leak from DUMMY_SILENT_ID at sample 0) and emit zero
+        // rejected-route console errors.
+        const tracksWithAux: MixerTrack[] = [
+          { id: 0, name: 'Master', volume: 1, pan: 0, mute: false, solo: false, color: '#fff', peakL: 0, peakR: 0, fxSlots: [] },
+          {
+            id: 1,
+            name: 'Source Insert',
+            volume: 1,
+            pan: 0,
+            mute: false,
+            solo: false,
+            color: '#10b981',
+            peakL: 0,
+            peakR: 0,
+            fxSlots: [],
+            auxSends: [{ targetId: 6, amount: 0.5 }],
+          },
+          {
+            id: 6,
+            name: 'Aux 1',
+            volume: 0,
+            pan: 0,
+            mute: false,
+            solo: false,
+            isAux: true,
+            color: '#f59e0b',
+            peakL: 0,
+            peakR: 0,
+            fxSlots: [],
+          },
+        ];
+
+        const result = await audioEngine.renderProjectStems(
+          [ch],
+          [clip],
+          tracksWithAux,
+          120,
+          1,
+          16,
+          'song',
+          undefined,
+          undefined,
+          true
+        );
+        const rejectedRouteErrors = consoleErrors.filter(args =>
+          String(args[0] ?? '').includes('Mixer routing update rejected')
+        );
+        assert.equal(rejectedRouteErrors.length, 0, `Expected 0 rejected route errors, got ${JSON.stringify(rejectedRouteErrors)}`);
+
+        const wetStemBlob = result.stems['return_6_Aux_1.wav'];
+        assert.ok(wetStemBlob instanceof Blob, `Expected wet aux stem blob to be exported, keys=${Object.keys(result.stems).join(',')}`);
+        const wavBytes = new DataView(await wetStemBlob.arrayBuffer());
+        let maxPcmSample = 0;
+        for (let offset = 44; offset + 2 <= wavBytes.byteLength; offset += 2) {
+          const sample = Math.abs(wavBytes.getInt16(offset, true));
+          if (sample > maxPcmSample) maxPcmSample = sample;
+        }
+        assert.equal(maxPcmSample, 0, 'Wet aux stem must not leak dry signal through DUMMY_SILENT_ID at Bar 0');
+      } finally {
+        console.error = origConsoleError;
+        (globalThis as any).AudioContext = prevAudioCtx;
+        (globalThis as any).OfflineAudioContext = prevOfflineCtx;
+      }
     });
 
   });

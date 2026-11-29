@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { MixerRoutingAdapter } from './mixerRoutingAdapter';
 import { audioEngine } from './audioEngine';
+import { createDefaultProjectState, normalizeMixerRoutingReferences, normalizeProjectState } from '../state/projectState';
 import type { MixerTrack } from '../types/daw';
 
 class FakeParam {
@@ -368,6 +369,80 @@ describe('Phase 27 mixer routing activation', () => {
       assert.deepEqual(calls[1].map((t: MixerTrack) => t.routingTargetId), [undefined, 2, 0]);
     } finally {
       engine.renderTimelineOffline = original;
+    }
+  });
+
+  it('Phase 14: normalizeMixerRoutingReferences rejects self-routes, 2-track cycles, longer cycles, and missing targets while preserving valid routes and succeeding in syncMixerRouting', () => {
+    const base = createDefaultProjectState();
+
+    // 1. Self-route (1 -> 1) and missing target (2 -> 999), plus valid route (3 -> 4 -> 0)
+    const withSelfAndMissing = normalizeMixerRoutingReferences({
+      ...base,
+      mixerTracks: base.mixerTracks.map(track => {
+        if (track.id === 1) return { ...track, routingTargetId: 1 };
+        if (track.id === 2) return { ...track, routingTargetId: 999 };
+        if (track.id === 3) return { ...track, routingTargetId: 4 };
+        if (track.id === 4) return { ...track, routingTargetId: 0 };
+        return track;
+      }),
+    });
+    assert.equal(withSelfAndMissing.mixerTracks.find(t => t.id === 1)?.routingTargetId, 0);
+    assert.equal(withSelfAndMissing.mixerTracks.find(t => t.id === 2)?.routingTargetId, 0);
+    assert.equal(withSelfAndMissing.mixerTracks.find(t => t.id === 3)?.routingTargetId, 4);
+    assert.equal(withSelfAndMissing.mixerTracks.find(t => t.id === 4)?.routingTargetId, 0);
+
+    // 2. Two-track cycle (1 -> 2 -> 1)
+    const withTwoTrackCycle = normalizeProjectState({
+      ...base,
+      mixerTracks: base.mixerTracks.map(track => {
+        if (track.id === 1) return { ...track, routingTargetId: 2 };
+        if (track.id === 2) return { ...track, routingTargetId: 1 };
+        return track;
+      }),
+    });
+    assert.equal(withTwoTrackCycle.mixerTracks.find(t => t.id === 1)?.routingTargetId, 2);
+    assert.equal(withTwoTrackCycle.mixerTracks.find(t => t.id === 2)?.routingTargetId, 0);
+
+    // 3. Three-track cycle (1 -> 2 -> 3 -> 1) with valid side chain (5 -> 6 -> 0)
+    const withThreeTrackCycle = normalizeProjectState({
+      ...base,
+      mixerTracks: base.mixerTracks.map(track => {
+        if (track.id === 1) return { ...track, routingTargetId: 2 };
+        if (track.id === 2) return { ...track, routingTargetId: 3 };
+        if (track.id === 3) return { ...track, routingTargetId: 1 };
+        if (track.id === 5) return { ...track, routingTargetId: 6 };
+        if (track.id === 6) return { ...track, routingTargetId: 0 };
+        return track;
+      }),
+    });
+    assert.equal(withThreeTrackCycle.mixerTracks.find(t => t.id === 1)?.routingTargetId, 2);
+    assert.equal(withThreeTrackCycle.mixerTracks.find(t => t.id === 2)?.routingTargetId, 3);
+    assert.equal(withThreeTrackCycle.mixerTracks.find(t => t.id === 3)?.routingTargetId, 0);
+    assert.equal(withThreeTrackCycle.mixerTracks.find(t => t.id === 5)?.routingTargetId, 6);
+    assert.equal(withThreeTrackCycle.mixerTracks.find(t => t.id === 6)?.routingTargetId, 0);
+
+    // 4. Verify normalized projects never throw in audioEngine.syncMixerRouting
+    const engine = audioEngine as any;
+    const previousCtx = engine.ctx;
+    const previousMasterGain = engine.masterGain;
+    const previousMixerChannels = engine.mixerChannels;
+    const previousAdapter = engine.mixerRoutingAdapter;
+    engine.ctx = new FakeContext();
+    engine.masterGain = new FakeNode();
+    engine.mixerChannels = new Map();
+    engine.mixerRoutingAdapter = null;
+    try {
+      for (const normalized of [withSelfAndMissing, withTwoTrackCycle, withThreeTrackCycle]) {
+        for (const track of normalized.mixerTracks) {
+          engine.getOrCreateMixerChannel(track.id);
+        }
+        assert.doesNotThrow(() => engine.syncMixerRouting(normalized.mixerTracks));
+      }
+    } finally {
+      engine.ctx = previousCtx;
+      engine.masterGain = previousMasterGain;
+      engine.mixerChannels = previousMixerChannels;
+      engine.mixerRoutingAdapter = previousAdapter;
     }
   });
 });
