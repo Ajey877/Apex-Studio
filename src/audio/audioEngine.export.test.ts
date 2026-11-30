@@ -1401,5 +1401,175 @@ describe('Phase 3A: Render Architecture & Audio Fidelity', () => {
       }
     });
 
+    it('Phase 14 review: refreshMixerSolo seeds 0 at offline sample zero / new channel init, but preserves unity start and 5ms smooth transitions for initialized live solo/unsolo', async () => {
+      const engineAny = audioEngine as any;
+      const prevCtx = engineAny.ctx;
+      const prevChannels = engineAny.mixerChannels;
+      const prevMasterGain = engineAny.masterGain;
+      const prevLastKnown = engineAny.lastKnownMixerTracks;
+      const prevSoloTracks = engineAny.soloTracks;
+      const prevIsOffline = engineAny.isOfflineRendering;
+      const prevAudioCtx = (globalThis as any).AudioContext;
+      const prevOfflineCtx = (globalThis as any).OfflineAudioContext;
+
+      try {
+        // 1. Offline sample-zero solo suppression starts at 0 without leakage
+        (globalThis as any).AudioContext = RealWebAudio.AudioContext;
+        (globalThis as any).OfflineAudioContext = RealWebAudio.OfflineAudioContext;
+        const seedCtx = new RealWebAudio.OfflineAudioContext(2, 4800, 48000);
+        const pcm = seedCtx.createBuffer(2, 4800, 48000);
+        for (let i = 0; i < 4800; i++) {
+          pcm.getChannelData(0)[i] = 0.8;
+          pcm.getChannelData(1)[i] = 0.8;
+        }
+        audioEngine.setSampleBuffer('phase14-solo-review-pcm', pcm as unknown as AudioBuffer);
+        const ch: Channel = {
+          ...synthChannel,
+          id: 'ch-phase14-solo-review',
+          name: 'Solo Review Source',
+          instrumentType: 'sampler',
+          sampleUrl: 'phase14-solo-review-pcm',
+          color: '#10b981',
+          volume: 1,
+          pan: 0,
+          pitch: 0,
+          mute: false,
+          solo: false,
+          steps: [],
+          notes: [],
+          mixerTrackId: 1,
+        };
+        const clip: PlaylistClip = {
+          id: 'clip-phase14-solo-review',
+          name: 'Solo Review Clip',
+          trackIndex: 0,
+          startBar: 0,
+          lengthBars: 1,
+          type: 'audio',
+          audioBufferId: 'phase14-solo-review-pcm',
+          channelId: ch.id,
+          color: '#10b981',
+        };
+        const tracks: MixerTrack[] = [
+          { id: 0, name: 'Master', volume: 1, pan: 0, mute: false, solo: false, color: '#fff', peakL: 0, peakR: 0, fxSlots: [] },
+          { id: 1, name: 'Insert 1', volume: 1, pan: 0, mute: false, solo: false, color: '#10b981', peakL: 0, peakR: 0, fxSlots: [] },
+          { id: 2, name: 'Insert 2', volume: 1, pan: 0, mute: false, solo: true, color: '#3b82f6', peakL: 0, peakR: 0, fxSlots: [] },
+        ];
+        const offlineSoloRender = await audioEngine.renderTimelineOffline(
+          [ch], [clip], tracks, 120, 1, 48000, false, 'song', undefined, undefined, undefined, 0, undefined, 'pre-master'
+        );
+        assert.equal(offlineSoloRender.getChannelData(0)[0], 0, 'Offline sample-zero solo suppression must be 0 at sample 0');
+        let offlinePeak = 0;
+        for (let i = 0; i < offlineSoloRender.length; i++) {
+          offlinePeak = Math.max(offlinePeak, Math.abs(offlineSoloRender.getChannelData(0)[i]));
+        }
+        assert.equal(offlinePeak, 0, 'Offline sample-zero solo suppression must not leak any audio');
+
+        // 2. Live initialized channel first solo suppression starts gate at unity (1) and schedules 5ms transition to 0,
+        //    and subsequent unsolo/solo transitions remain smooth; newly initialized channel while solo is active seeds 0 immediately.
+        const mockCtx = new MockOfflineAudioContext(2, 48000, 48000) as any;
+        const initialValuesByGate = new WeakMap<object, number>();
+        const origCreateGain = mockCtx.createGain.bind(mockCtx);
+        mockCtx.createGain = () => {
+          const g = origCreateGain();
+          const origSetTarget = g.gain.setTargetAtTime.bind(g.gain);
+          g.gain.setTargetAtTime = (val: number, time: number, tc: number) => {
+            if (!initialValuesByGate.has(g)) {
+              initialValuesByGate.set(g, g.gain.value);
+            }
+            origSetTarget(val, time, tc);
+          };
+          return g;
+        };
+
+        engineAny.isOfflineRendering = false;
+        engineAny.ctx = mockCtx;
+        engineAny.masterGain = origCreateGain();
+        engineAny.mixerChannels = new Map();
+        engineAny.lastKnownMixerTracks = new Map();
+        engineAny.soloTracks = new Map();
+
+        mockCtx.currentTime = 0;
+        const liveTrack0: MixerTrack = { ...tracks[0], solo: false };
+        const liveTrack1: MixerTrack = { ...tracks[1], solo: false };
+        const liveTrack2: MixerTrack = { ...tracks[2], solo: false };
+        audioEngine.updateMixerTrack(liveTrack0);
+        audioEngine.updateMixerTrack(liveTrack1);
+        audioEngine.updateMixerTrack(liveTrack2);
+
+        const ch1 = engineAny.mixerChannels.get(1);
+        assert.equal(ch1.initialized, true);
+        assert.equal(ch1.soloGate, undefined, 'No soloGate before any track is soloed');
+
+        // First-time live solo suppression on already-initialized channel 1 at t = 0.25s
+        mockCtx.currentTime = 0.25;
+        audioEngine.updateMixerTrack({ ...liveTrack2, solo: true });
+        assert.ok(ch1.soloGate, 'soloGate created when sibling track 2 is soloed');
+        assert.equal(
+          initialValuesByGate.get(ch1.soloGate),
+          1,
+          'First-time live solo suppression on an initialized channel must create gate at unity (1) before scheduling 5ms transition'
+        );
+        assert.deepEqual(
+          ch1.soloGate.gain.events,
+          [{ type: 'setTargetAtTime', value: 0, time: 0.25, timeConstant: 0.005 }],
+          'First-time live solo suppression on an initialized channel must not call setValueAtTime(0)'
+        );
+
+        // Unsolo at t = 0.50s restores smoothly via 5ms setTargetAtTime(1, 0.5, 0.005)
+        mockCtx.currentTime = 0.5;
+        audioEngine.updateMixerTrack({ ...liveTrack2, solo: false });
+        assert.deepEqual(
+          ch1.soloGate.gain.events,
+          [
+            { type: 'setTargetAtTime', value: 0, time: 0.25, timeConstant: 0.005 },
+            { type: 'setTargetAtTime', value: 1, time: 0.5, timeConstant: 0.005 },
+          ],
+          'Unsolo must transition smoothly to 1 with 5ms time constant without setValueAtTime'
+        );
+
+        // Re-solo at t = 0.75s transitions smoothly via 5ms setTargetAtTime(0, 0.75, 0.005)
+        mockCtx.currentTime = 0.75;
+        audioEngine.updateMixerTrack({ ...liveTrack2, solo: true });
+        assert.deepEqual(
+          ch1.soloGate.gain.events,
+          [
+            { type: 'setTargetAtTime', value: 0, time: 0.25, timeConstant: 0.005 },
+            { type: 'setTargetAtTime', value: 1, time: 0.5, timeConstant: 0.005 },
+            { type: 'setTargetAtTime', value: 0, time: 0.75, timeConstant: 0.005 },
+          ],
+          'Subsequent live solo must transition smoothly to 0 with 5ms time constant'
+        );
+
+        // Newly initialized channel 3 created while track 2 is already soloed must seed 0 immediately
+        mockCtx.currentTime = 1.0;
+        const liveTrack3: MixerTrack = { id: 3, name: 'Insert 3', volume: 1, pan: 0, mute: false, solo: false, color: '#f59e0b', peakL: 0, peakR: 0, fxSlots: [] };
+        audioEngine.updateMixerTrack(liveTrack3);
+        const ch3 = engineAny.mixerChannels.get(3);
+        assert.ok(ch3.soloGate, 'Newly initialized channel while solo is active receives soloGate');
+        assert.equal(
+          initialValuesByGate.get(ch3.soloGate),
+          0,
+          'Newly initialized channel while solo is active must seed gate at 0 immediately'
+        );
+        assert.deepEqual(
+          ch3.soloGate.gain.events,
+          [
+            { type: 'setValueAtTime', value: 0, time: 1.0 },
+            { type: 'setTargetAtTime', value: 0, time: 1.0, timeConstant: 0.005 },
+          ]
+        );
+      } finally {
+        engineAny.ctx = prevCtx;
+        engineAny.mixerChannels = prevChannels;
+        engineAny.masterGain = prevMasterGain;
+        engineAny.lastKnownMixerTracks = prevLastKnown;
+        engineAny.soloTracks = prevSoloTracks;
+        engineAny.isOfflineRendering = prevIsOffline;
+        (globalThis as any).AudioContext = prevAudioCtx;
+        (globalThis as any).OfflineAudioContext = prevOfflineCtx;
+      }
+    });
+
   });
 });

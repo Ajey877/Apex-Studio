@@ -2444,13 +2444,14 @@ class AudioEngine {
     for (const [id, channel] of this.mixerChannels) {
       const allowed = !audible || audible.has(id);
       const targetGain = allowed ? 1 : 0;
+      const immediateSoloInit = !channel.initialized || (this.isOfflineRendering && now === 0);
       const createdGate = !allowed && !channel.soloGate;
       // Keep the historical non-solo topology byte-for-byte unchanged. A gate is
       // needed only when a solo first suppresses this channel; automation still
       // owns the independent output fader, so it cannot reopen a soloed-out path.
       if (createdGate) {
         const gate = this.ctx!.createGain();
-        gate.gain.value = targetGain;
+        gate.gain.value = immediateSoloInit ? targetGain : 1;
         try {
           gate.connect(channel.output);
           try { channel.duckingGain.disconnect(channel.output); } catch { /* fallback below */ }
@@ -2465,7 +2466,7 @@ class AudioEngine {
         }
       }
       if (channel.soloGate) {
-        if (createdGate || !channel.initialized || (this.isOfflineRendering && now === 0)) {
+        if (immediateSoloInit) {
           channel.soloGate.gain.value = targetGain;
           channel.soloGate.gain.setValueAtTime?.(targetGain, now);
         }
