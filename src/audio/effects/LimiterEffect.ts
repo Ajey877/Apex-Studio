@@ -36,12 +36,56 @@ export class LimiterEffect implements AudioEffect {
   }
 
   setParameter(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'set');
+  }
+
+  scheduleParameterRamp(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'ramp');
+  }
+
+  cancelScheduledParameter(name: string, time: number): void {
+    this.assertAlive();
+    if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
+    switch (name) {
+      case 'ceiling': this.limiter.threshold.cancelScheduledValues(time); return;
+      case 'release': this.limiter.release.cancelScheduledValues(time); return;
+      case 'drive': this.drive.gain.cancelScheduledValues(time); return;
+      case 'mix':
+        this.dry.gain.cancelScheduledValues(time);
+        this.wet.gain.cancelScheduledValues(time);
+        return;
+      default: throw new Error(`Unknown Limiter effect parameter: ${name}`);
+    }
+  }
+
+  private applyParameter(name: string, value: number, time: number, mode: 'set' | 'ramp'): void {
     this.assertAlive(); assertFiniteEffectParameter(name, value); if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.'); this.validate(name, value);
     switch (name) {
-      case 'ceiling': this.limiter.threshold.setValueAtTime(value, time); this.ceilingLinear = Math.pow(10, value / 20); this.updateCeilingCurve(); return;
-      case 'release': this.limiter.release.setValueAtTime(value, time); return;
-      case 'drive': this.drive.gain.setValueAtTime(Math.pow(10, value / 20), time); return;
-      case 'mix': this.dry.gain.setValueAtTime(1 - value, time); this.wet.gain.setValueAtTime(value, time); return;
+      case 'ceiling': {
+        if (mode === 'ramp') this.limiter.threshold.linearRampToValueAtTime(value, time);
+        else this.limiter.threshold.setValueAtTime(value, time);
+        this.ceilingLinear = Math.pow(10, value / 20); this.updateCeilingCurve(); return;
+      }
+      case 'release': {
+        if (mode === 'ramp') this.limiter.release.linearRampToValueAtTime(value, time);
+        else this.limiter.release.setValueAtTime(value, time);
+        return;
+      }
+      case 'drive': {
+        if (mode === 'ramp') this.drive.gain.linearRampToValueAtTime(Math.pow(10, value / 20), time);
+        else this.drive.gain.setValueAtTime(Math.pow(10, value / 20), time);
+        return;
+      }
+      case 'mix': {
+        if (mode === 'ramp') {
+          this.dry.gain.linearRampToValueAtTime(1 - value, time);
+          this.wet.gain.linearRampToValueAtTime(value, time);
+        } else {
+          this.dry.gain.setValueAtTime(1 - value, time);
+          this.wet.gain.setValueAtTime(value, time);
+        }
+        return;
+      }
       default: throw new Error(`Unknown Limiter effect parameter: ${name}`);
     }
   }

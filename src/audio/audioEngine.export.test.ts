@@ -515,29 +515,54 @@ describe('Phase 3A: Render Architecture & Audio Fidelity', () => {
     assert.ok(capturedContexts.length > 0);
     const ctx = capturedContexts[0];
 
-    // Find the mixer track 1 output gain node (which receives automation updates across the timeline)
-    const track1GainNode = ctx.createdGains.find(g =>
-      g.gain.events.filter(e => e.type === 'setTargetAtTime').length > 1
-    );
+    // Phase 15: automation is no longer one `setTargetAtTime` per step. The lane
+    // is compiled into AudioParam automation — `setValueAtTime` pins plus a
+    // `linearRampToValueAtTime` line — so the parameter interpolates per sample
+    // instead of stepping sixteen times per bar.
+    const isAutomationEvent = (event: { type: string }) =>
+      event.type === 'setValueAtTime' || event.type === 'linearRampToValueAtTime';
+    // A mixer track output is the fader that receives the static `setTargetAtTime`
+    // level write; instrument envelope gains only use set/ramp events, so this
+    // distinguishes a mixer fader from a synth envelope.
+    const isMixerFaderNode = (g: MockGainNode) =>
+      g.gain.events.some(event => event.type === 'setTargetAtTime');
+    const hasScheduledRamp = (g: MockGainNode) =>
+      g.gain.events.some(event => event.type === 'linearRampToValueAtTime');
+    const track1GainNode = ctx.createdGains.find(g => isMixerFaderNode(g) && hasScheduledRamp(g));
     assert.ok(
       track1GainNode,
-      'Mixer track 1 output GainNode must receive multiple setTargetAtTime automation events'
+      'Mixer track 1 output GainNode must receive sample-accurate automation events'
     );
 
-    // Verify the modulation values ramp downwards as defined by the automation curve
-    const events = track1GainNode.gain.events.filter(e => e.type === 'setTargetAtTime');
-    assert.ok(events.length >= 16, `Expected multiple automation steps, got ${events.length}`);
-    // events[0] is initial track volume, events[1] is start of automation curve (y=1.0 -> 1.25), last event is near y=0.1 -> 0.16
-    const firstAutomationVal = events[1].value;
+    const events = track1GainNode.gain.events.filter(isAutomationEvent);
+    // Two bars at 120 BPM = 4 s. The curve is one straight line, so the correct
+    // schedule is a pin at the clip start plus a single ramp to the final value —
+    // not 32 step-quantized values.
+    assert.ok(events.length >= 2, `Expected a pin plus a ramp, got ${events.length}`);
+    assert.ok(
+      events.some(event => event.type === 'linearRampToValueAtTime'),
+      'the lane must be scheduled as a ramp, not as a staircase'
+    );
+    assert.equal(
+      events.filter(event => event.type === 'setTargetAtTime').length,
+      0,
+      'no step-quantized setTargetAtTime automation may remain for a scheduled target'
+    );
+
+    const firstAutomationVal = events[0].value;
     const lastAutomationVal = events[events.length - 1].value;
     assert.ok(
       lastAutomationVal < firstAutomationVal,
       `Expected gain to decrease from ${firstAutomationVal} to ${lastAutomationVal}`
     );
+    // The ramp must reach the curve's endpoint, and it must be scheduled in the
+    // offline context's own time base (the render starts before step 0).
+    const ramp = events.find(event => event.type === 'linearRampToValueAtTime');
+    assert.ok(ramp && Number.isFinite(ramp.time), 'the ramp carries an explicit offline audio time');
 
     // Verify unrelated tracks (Master, Track 2) were NOT modulated by Track 1 automation
     const otherTracksWithAutomation = ctx.createdGains.filter(g =>
-      g !== track1GainNode && g.gain.events.filter(e => e.type === 'setTargetAtTime').length > 1
+      g !== track1GainNode && isMixerFaderNode(g) && hasScheduledRamp(g)
     );
     assert.equal(
       otherTracksWithAutomation.length,

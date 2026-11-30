@@ -50,17 +50,60 @@ const engine = audioEngine as unknown as EngineInternals;
 class FakeParam {
   value: number;
   readonly writes: Array<{ value: number; time: number }> = [];
+  /**
+   * Phase 15: the scheduled envelope, kept apart from `writes` so a test can ask
+   * what the AudioParam actually produces at an arbitrary instant (a ramp
+   * interpolates; `writes` only records the endpoints).
+   */
+  readonly events: Array<{ kind: 'set' | 'ramp'; value: number; time: number }> = [];
   constructor(value = 0) {
     this.value = value;
   }
   setValueAtTime(value: number, time = 0): void {
     this.value = value;
     this.writes.push({ value, time });
+    this.events.push({ kind: 'set', value, time });
   }
-  linearRampToValueAtTime(value: number, time = 0): void { this.setValueAtTime(value, time); }
+  linearRampToValueAtTime(value: number, time = 0): void {
+    this.value = value;
+    this.writes.push({ value, time });
+    this.events.push({ kind: 'ramp', value, time });
+  }
   setTargetAtTime(value: number, time = 0): void { this.setValueAtTime(value, time); }
-  exponentialRampToValueAtTime(value: number, time = 0): void { this.setValueAtTime(value, time); }
-  cancelScheduledValues(): void {}
+  exponentialRampToValueAtTime(value: number, time = 0): void {
+    this.value = value;
+    this.writes.push({ value, time });
+    this.events.push({ kind: 'ramp', value, time });
+  }
+  cancelScheduledValues(time = 0): void {
+    for (let index = this.events.length - 1; index >= 0; index -= 1) {
+      if (this.events[index]!.time >= time) this.events.splice(index, 1);
+    }
+  }
+  /** The value this param produces at `time` (set pins, ramps interpolate). */
+  valueAt(time: number): number {
+    const sorted = [...this.events].sort((left, right) => left.time - right.time);
+    let held = 0;
+    let priorTime = 0;
+    for (const event of sorted) {
+      if (event.kind === 'set') {
+        if (event.time > time + 1e-12) break;
+        held = event.value;
+        priorTime = event.time;
+        continue;
+      }
+      if (event.time <= time + 1e-12) {
+        held = event.value;
+        priorTime = event.time;
+        continue;
+      }
+      const span = event.time - priorTime;
+      const progress = span > 0 ? Math.min(1, Math.max(0, (time - priorTime) / span)) : 1;
+      held += (event.value - held) * progress;
+      break;
+    }
+    return held;
+  }
 }
 
 class FakeNode {
@@ -366,10 +409,12 @@ const callSite = (source: string, needle: string): string => {
  * any automation runs, so raw write lists are not comparable across renders;
  * grouping by time removes that difference.
  */
-const scheduledByTime = (param: FakeParam): Array<{ time: number; value: number }> => {
-  const byTime = new Map<number, number>();
-  for (const write of param.writes) byTime.set(write.time, write.value);
-  return [...byTime.entries()].map(([time, value]) => ({ time, value })).sort((a, b) => a.time - b.time);
+const scheduledByTime = (param: FakeParam): Array<{ time: number; value: number; kind: 'set' | 'ramp' }> => {
+  const byTime = new Map<number, { value: number; kind: 'set' | 'ramp' }>();
+  for (const event of param.events) byTime.set(event.time, { value: event.value, kind: event.kind });
+  return [...byTime.entries()]
+    .map(([time, entry]) => ({ time, value: entry.value, kind: entry.kind }))
+    .sort((a, b) => a.time - b.time);
 };
 
 // 120 BPM -> a 16th note is 0.125 s, which is the render's step grid.
@@ -509,7 +554,7 @@ describe('Phase 81 correction B: FX automation reaches real effect parameters du
     }
   });
 
-  it('schedules each step at the render\'s own time base, not at time zero', async () => {
+  it('schedules the lane on the render\'s own time base, as a ramp, not at time zero', async () => {
     startLiveTake(fixtureTracks(), fixtureChannels());
     const clip = makeAutomationClip('auto-ramp', fxParamTarget(2, 'fx-comp', 'threshold'),
       [{ x: 0, y: 0 }, { x: 1, y: 1 }], 0, 2);
@@ -517,32 +562,50 @@ describe('Phase 81 correction B: FX automation reaches real effect parameters du
     const { offlineEffects } = await renderOffline([clip], { totalBars: 2 });
     const param = offlineParam(offlineEffects, 'compressor', 'threshold', 2, 'fx-comp')!;
 
-    // 2 bars at 120 BPM = 32 steps of 0.125 s. Every step inside the clip is a
-    // scheduled automation event at its own render time.
+    // Phase 15: a linear lane is no longer written once per render step. It is
+    // compiled into AudioParam automation — a pin at the clip start plus one
+    // `linearRampToValueAtTime` to the lane's endpoint — so the parameter
+    // interpolates per audio sample instead of stepping 32 times over 2 bars.
     const scheduled = scheduledByTime(param);
-    const expectedTimes = Array.from({ length: 32 }, (_, step) => step * STEP_SECONDS);
     assert.deepEqual(
-      scheduled.map(entry => Number(entry.time.toFixed(6))),
-      expectedTimes.map(time => Number(time.toFixed(6))),
-      'the lane must be scheduled once per render step, on the render\'s own time grid',
+      scheduled.map(entry => entry.kind),
+      ['set', 'ramp'],
+      `expected a pin plus a single ramp, got ${JSON.stringify(scheduled)}`,
     );
-    // Threshold runs -100..0 dBFS, so the ramp must climb monotonically.
-    const values = scheduled.map(entry => entry.value);
-    for (let index = 1; index < values.length; index += 1) {
-      assert.ok(values[index]! >= values[index - 1]!, 'the ramp must not go backwards');
-    }
-    assert.ok(Math.abs(values[0]! - -100) < 1e-9, 'the first step sits at the contract minimum');
-    // The render schedules steps 0..31 of a 2-bar clip, so the lane is read at
-    // relX = 31/32, not at its end point. The expectation is derived from the
-    // same lane geometry the scheduler uses rather than hardcoded.
-    const lastRelX = (1 + 15 / 16) / 2;
-    const spec = resolveFxParameterSpec('compressor', 'threshold')!;
-    const expectedLast = spec.min + lastRelX * (spec.max - spec.min);
+    // The events sit on the render's own time base: the lane starts where the
+    // clip starts (the render's step 0, offset by any mastering preroll) and ends
+    // one clip length later — not all at time zero, which is the bug this test
+    // guards against.
     assert.ok(
-      Math.abs(values[values.length - 1]! - expectedLast) < 1e-9,
-      `the last step must sit at ${expectedLast}, got ${values[values.length - 1]}`,
+      scheduled[scheduled.length - 1]!.time > scheduled[0]!.time,
+      `the ramp must be scheduled forward in render time, got ${JSON.stringify(scheduled)}`,
     );
-    assert.ok(values.some(value => Math.abs(value - -50) < 1e-9), 'the ramp passes through the mid-range value');
+    // 2 bars at 120 BPM = 4 s: the ramp ends one clip length after the pin.
+    const span = scheduled[scheduled.length - 1]!.time - scheduled[0]!.time;
+    assert.ok(Math.abs(span - 32 * STEP_SECONDS) < 1e-6, `the ramp must span the clip, got ${span}s`);
+    assert.ok(
+      Math.abs(scheduled[0]!.value - -100) < 1e-9,
+      'the ramp starts at the contract minimum',
+    );
+
+    // Sample-accurate interior values: the envelope at the halfway point of the
+    // lane is the contract midpoint, which the old per-step grid only hit because
+    // the step boundary happened to line up.
+    const midpoint = scheduled[0]!.time + span / 2;
+    const spec = resolveFxParameterSpec('compressor', 'threshold')!;
+    const expectedMid = spec.min + 0.5 * (spec.max - spec.min);
+    assert.ok(
+      Math.abs(param.valueAt(midpoint) - expectedMid) < 1e-6,
+      `the ramp must pass through ${expectedMid} at its midpoint, got ${param.valueAt(midpoint)}`,
+    );
+    assert.ok(
+      Math.abs(param.valueAt(scheduled[0]!.time) - spec.min) < 1e-6,
+      'the lane starts at the contract minimum',
+    );
+    assert.ok(
+      Math.abs(param.valueAt(scheduled[scheduled.length - 1]!.time) - spec.max) < 1e-6,
+      'the lane ends at the contract maximum',
+    );
   });
 
   it('converts normalized automation onto the contract range during export', async () => {
@@ -823,21 +886,27 @@ describe('Phase 81 correction D: the intentional dry export stays correct', () =
     const mixerLane = makeAutomationClip('auto-mixer-vol', { type: 'mixer_vol', targetId: 2, label: 'Mixer Insert 2 Volume' },
       [{ x: 0, y: 1 }, { x: 1, y: 1 }], 0, 1);
 
-    const applied: Array<{ targetId: string | number; value: number }> = [];
-    const original = engine.applyAutomationValue.bind(audioEngine);
-    engine.applyAutomationValue = (target: any, value: number, ...rest: any[]) => {
-      applied.push({ targetId: target?.targetId, value });
-      return original(target, value, ...rest);
+    // Phase 15: a mixer lane is AudioParam-backed, so the export evaluates it
+    // through the shared `AutomationScheduler` (one call for the whole render)
+    // rather than through the retired per-step `applyAutomationValue` path.
+    const scheduled: Array<{ targetId: string; clipLengthSteps: number }> = [];
+    const scheduler = engine.automationScheduler as { scheduleWindow?: (request: any) => number };
+    const originalSchedule = scheduler.scheduleWindow;
+    scheduler.scheduleWindow = (request: any) => {
+      for (const clip of request?.clips ?? []) {
+        scheduled.push({ targetId: String(clip.target.targetId), clipLengthSteps: clip.clipLengthSteps });
+      }
+      return originalSchedule ? originalSchedule.call(scheduler, request) : 0;
     };
     try {
       await renderOffline([mixerLane], { includeMixerFx: false, totalBars: 1 });
     } finally {
-      engine.applyAutomationValue = original;
+      if (originalSchedule) scheduler.scheduleWindow = originalSchedule;
     }
 
-    assert.ok(applied.length > 0, 'a dry export still evaluates automation lanes');
-    assert.ok(applied.every(entry => entry.targetId === 2), 'only the mixer lane was evaluated');
-    assert.equal(applied[applied.length - 1]!.value, 1);
+    assert.ok(scheduled.length > 0, 'a dry export still evaluates automation lanes');
+    assert.ok(scheduled.every(entry => entry.targetId === '2'), 'only the mixer lane was evaluated');
+    assert.equal(scheduled[0]!.clipLengthSteps, 16, 'the lane is resolved to its full one-bar span');
   });
 
   it('excludes FX for every family the contract owns, not only some of them', async () => {

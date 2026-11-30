@@ -63,6 +63,29 @@ export class ReverbEffect implements AudioEffect {
   }
 
   setParameter(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'set');
+  }
+
+  scheduleParameterRamp(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'ramp');
+  }
+
+  cancelScheduledParameter(name: string, time: number): void {
+    if (this.disposed) throw new Error('Cannot automate a disposed Reverb effect.');
+    if (!Number.isFinite(time)) {
+      throw new Error('Effect parameter time must be finite.');
+    }
+    switch (name) {
+      case 'wet': this.wetGain.gain.cancelScheduledValues(time); return;
+      case 'dry': this.dryGain.gain.cancelScheduledValues(time); return;
+      case 'decay':
+        for (const feedback of this.feedbackGains) feedback.gain.cancelScheduledValues(time);
+        return;
+      default: throw new Error(`Unknown Reverb effect parameter: ${name}`);
+    }
+  }
+
+  private applyParameter(name: string, value: number, time: number, mode: 'set' | 'ramp'): void {
     assertFiniteEffectParameter(name, value);
     if (!Number.isFinite(time)) {
       throw new Error('Effect parameter time must be finite.');
@@ -72,18 +95,21 @@ export class ReverbEffect implements AudioEffect {
     switch (name) {
       case 'wet':
         this.assertUnit(name, value);
-        this.wetGain.gain.setValueAtTime(value, time);
+        if (mode === 'ramp') this.wetGain.gain.linearRampToValueAtTime(value, time);
+        else this.wetGain.gain.setValueAtTime(value, time);
         return;
       case 'dry':
         this.assertUnit(name, value);
-        this.dryGain.gain.setValueAtTime(value, time);
+        if (mode === 'ramp') this.dryGain.gain.linearRampToValueAtTime(value, time);
+        else this.dryGain.gain.setValueAtTime(value, time);
         return;
       case 'decay':
         if (value < 0 || value > MAX_DECAY) {
           throw new RangeError(`Reverb effect decay must be between 0 and ${MAX_DECAY}.`);
         }
         for (const feedback of this.feedbackGains) {
-          feedback.gain.setValueAtTime(value, time);
+          if (mode === 'ramp') feedback.gain.linearRampToValueAtTime(value, time);
+          else feedback.gain.setValueAtTime(value, time);
         }
         return;
       default:
