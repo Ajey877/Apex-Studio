@@ -461,6 +461,7 @@ export interface MixerChannel {
   output: GainNode;
   duckingGain: GainNode;
   soloGate?: GainNode;
+  initialized?: boolean;
   panner: StereoPannerNode | GainNode;
   analyser: AnalyserNode;
   fxNodes: AudioNode[];
@@ -2439,16 +2440,22 @@ class AudioEngine {
   private refreshMixerSolo(): void {
     const tracks = this.isOfflineRendering ? this.activeMixerTracks : [...this.lastKnownMixerTracks.values()];
     const audible = mixerSoloAudibleIds(tracks);
+    const now = this.ctx?.currentTime ?? 0;
     for (const [id, channel] of this.mixerChannels) {
       const allowed = !audible || audible.has(id);
+      const targetGain = allowed ? 1 : 0;
+      const immediateSoloInit = !channel.initialized || (this.isOfflineRendering && now === 0);
+      const createdGate = !allowed && !channel.soloGate;
       // Keep the historical non-solo topology byte-for-byte unchanged. A gate is
       // needed only when a solo first suppresses this channel; automation still
       // owns the independent output fader, so it cannot reopen a soloed-out path.
-      if (!allowed && !channel.soloGate) {
+      if (createdGate) {
         const gate = this.ctx!.createGain();
+        gate.gain.value = immediateSoloInit ? targetGain : 1;
         try {
           gate.connect(channel.output);
-          channel.duckingGain.disconnect(channel.output);
+          try { channel.duckingGain.disconnect(channel.output); } catch { /* fallback below */ }
+          try { channel.duckingGain.disconnect(); } catch { /* best effort */ }
           channel.duckingGain.connect(gate);
           channel.soloGate = gate;
         } catch (error) {
@@ -2458,11 +2465,17 @@ class AudioEngine {
           throw error;
         }
       }
-      if (channel.soloGate) channel.soloGate.gain.setTargetAtTime(allowed ? 1 : 0, this.ctx!.currentTime, 0.005);
+      if (channel.soloGate) {
+        if (immediateSoloInit) {
+          channel.soloGate.gain.value = targetGain;
+          channel.soloGate.gain.setValueAtTime?.(targetGain, now);
+        }
+        channel.soloGate.gain.setTargetAtTime(targetGain, now, 0.005);
+      }
     }
   }
 
-  public updateMixerTrack(track: MixerTrack) {
+  public updateMixerTrack(track: MixerTrack, options?: { syncRouting?: boolean }) {
     if (this.shouldBlockLiveMutation()) return;
     if (!this.isOfflineRendering) {
       this.lastKnownMixerTracks.set(track.id, structuredClone(track));
@@ -2476,17 +2489,29 @@ class AudioEngine {
     channel.sidechain = normalizeSidechainSettings(track.sidechain);
 
     const now = this.ctx.currentTime;
+    const immediateInit = !channel.initialized || (this.isOfflineRendering && now === 0);
     const targetVol = track.mute ? 0 : track.volume;
+    if (immediateInit) {
+      channel.output.gain.value = targetVol;
+      channel.output.gain.setValueAtTime?.(targetVol, now);
+    }
     channel.output.gain.setTargetAtTime(targetVol, now, 0.02);
 
     if ('pan' in channel.panner && channel.panner.pan) {
+      if (immediateInit) {
+        channel.panner.pan.value = track.pan;
+        channel.panner.pan.setValueAtTime?.(track.pan, now);
+      }
       channel.panner.pan.setTargetAtTime(track.pan, now, 0.02);
     }
 
     // Update FX chain if any
     this.rebuildTrackFxChain(track);
-    this.applyMixerTrackRouting(track);
+    if (options?.syncRouting !== false) {
+      this.applyMixerTrackRouting(track);
+    }
     this.refreshMixerSolo();
+    channel.initialized = true;
     // Phase 9A: attach/refresh/detach the level detector for this change. The
     // offline render awaits `attachSidechainDetectors()` explicitly instead.
     this.requestSidechainDetectorSync();
@@ -2635,6 +2660,13 @@ class AudioEngine {
   private applyMixerTrackRouting(track: MixerTrack): void {
     if (track.id === 0) return;
     const adapter = this.ensureMixerRoutingAdapter();
+    const knownTracks = new Map((this.activeMixerTracks.length ? this.activeMixerTracks : this.playbackProjectMixerTracks)
+      .map(item => [item.id, item]));
+    knownTracks.set(track.id, track);
+    const targetId = track.routingTargetId ?? 0;
+    if (targetId !== 0 && !this.mixerChannels.has(targetId) && knownTracks.has(targetId)) {
+      this.getOrCreateMixerChannel(targetId);
+    }
     const existingRoutes = new Map(
       adapter
         .getRoutes()
@@ -2644,11 +2676,11 @@ class AudioEngine {
     for (const trackId of this.mixerChannels.keys()) {
       if (trackId !== 0 && !existingRoutes.has(trackId)) existingRoutes.set(trackId, 0);
     }
-    existingRoutes.set(track.id, track.routingTargetId ?? 0);
-    const routes = [...existingRoutes.entries()].map(([trackId, targetId]) => ({ trackId, targetId }));
-    const knownTracks = new Map((this.activeMixerTracks.length ? this.activeMixerTracks : this.playbackProjectMixerTracks)
-      .map(item => [item.id, item]));
-    knownTracks.set(track.id, track);
+    existingRoutes.set(track.id, targetId);
+    const routes = [...existingRoutes.entries()].map(([routeTrackId, routeTargetId]) => ({
+      trackId: routeTrackId,
+      targetId: routeTargetId,
+    }));
     const routeDelayFrames = this.applyMixerLatencyCompensation([...knownTracks.values()], routes);
     const result = adapter.syncRoutes(routes, routeDelayFrames);
     if (!result.valid) {
@@ -5942,8 +5974,8 @@ class AudioEngine {
             this.buildReverbImpulse(2.5, 2.0, { seed: 0x10a4eb });
           }
           const masterTrack = renderTracks.find(track => track.id === 0);
-          if (masterTrack) this.updateMixerTrack(masterTrack); else this.getOrCreateMixerChannel(0);
-          for (const track of renderTracks) if (track.id !== 0) this.updateMixerTrack(track);
+          if (masterTrack) this.updateMixerTrack(masterTrack, { syncRouting: false }); else this.getOrCreateMixerChannel(0);
+          for (const track of renderTracks) if (track.id !== 0) this.updateMixerTrack(track, { syncRouting: false });
           this.syncMixerRouting(renderTracks);
         });
         // Phase 9B: the limiter must be in the graph before `startRendering()`,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { AudioDeviceManager } from './audioDeviceManager';
 import { ManagedAudioInput } from './managedAudioInput';
 import { LiveInputMonitor } from './liveInputMonitor';
+import { runLiveInputGraphPreservationAcceptance } from './liveInputAcceptance';
 import { mixerSoloAudibleIds } from './mixerSolo';
 import type { MixerTrack } from '../types/daw';
 
@@ -257,3 +258,127 @@ test('default aliases share the canonical preference session without an exact de
   assert.equal(f.requests.length, 1); assert.equal((f.requests[0].audio as MediaTrackConstraints).deviceId, undefined);
   a.release(); b.release(); assert.equal(f.root.track.stops, 1);
 });
+
+test('Phase 14: runLiveInputGraphPreservationAcceptance isolates monitored input from active project instruments on insert 1', async () => {
+  class GraphNode {
+    readonly incoming = new Set<GraphNode>();
+    readonly outgoing = new Set<GraphNode>();
+    gain = { value: 1 };
+    fftSize = 2048;
+    constructor(readonly sourceAmplitude = 0, readonly transferGain = 1) {}
+    connect(target: GraphNode): GraphNode {
+      this.outgoing.add(target);
+      target.incoming.add(this);
+      return target;
+    }
+    disconnect(target?: GraphNode): void {
+      if (target) {
+        this.outgoing.delete(target);
+        target.incoming.delete(this);
+        return;
+      }
+      for (const dest of this.outgoing) dest.incoming.delete(this);
+      this.outgoing.clear();
+    }
+    signalAmplitude(visited = new Set<GraphNode>()): number {
+      if (visited.has(this)) return 0;
+      visited.add(this);
+      let sumSq = this.sourceAmplitude * this.sourceAmplitude;
+      for (const prev of this.incoming) {
+        const amp = prev.signalAmplitude(new Set(visited)) * this.transferGain * (this.gain?.value ?? 1);
+        sumSq += amp * amp;
+      }
+      return Math.sqrt(sumSq);
+    }
+    getFloatTimeDomainData(samples: Float32Array): void {
+      const amp = this.signalAmplitude();
+      for (let i = 0; i < samples.length; i++) {
+        samples[i] = amp * Math.sin((2 * Math.PI * (i + 1)) / 32);
+      }
+    }
+  }
+
+  const f = fixture(1);
+  let clock = 1.0;
+  const graphContext = Object.assign(f.context, {
+    sampleRate: 48000,
+    get currentTime() {
+      clock += 0.05;
+      return clock;
+    },
+    createGain: () => new GraphNode(0, 1),
+    createChannelSplitter: () => new GraphNode(0, 1),
+    createAnalyser: () => new GraphNode(0, 1),
+    createMediaStreamSource: () => {
+      const node = new GraphNode(0.15, 1);
+      f.context.sources.push({
+        destination: null,
+        disconnected: false,
+        connect: destination => { node.connect(destination as GraphNode); },
+        disconnect: () => { node.disconnect(); },
+      });
+      return node as unknown as MediaStreamAudioSourceNode;
+    },
+  });
+
+  // Insert 1 has an active project instrument continuously feeding `channel1.input`
+  // with amplitude 0.20, even after live-input monitoring is disabled.
+  const channel1Input = new GraphNode(0, 1);
+  const channel1Output = new GraphNode(0, 0.2);
+  channel1Input.connect(channel1Output);
+  const activeProjectInstrument = new GraphNode(0.20, 1);
+  activeProjectInstrument.connect(channel1Input);
+
+  const channels = new Map<number, { input: GraphNode; output: GraphNode; fxNodes: GraphNode[] }>([
+    [0, { input: new GraphNode(), output: new GraphNode(), fxNodes: [new GraphNode()] }],
+    [1, { input: channel1Input, output: channel1Output, fxNodes: [new GraphNode()] }],
+    [2, { input: new GraphNode(), output: new GraphNode(), fxNodes: [new GraphNode()] }],
+    [3, { input: new GraphNode(), output: new GraphNode(), fxNodes: [new GraphNode()] }],
+    [4, { input: new GraphNode(), output: new GraphNode(), fxNodes: [] }],
+  ]);
+
+  let step = 0;
+  const fakeEngine = {
+    liveInputMonitor: f.monitor,
+    getContext: () => graphContext as unknown as AudioContext,
+    getTransportMusicalPosition: () => {
+      clock += 0.05;
+      return {
+        playing: true,
+        currentTime: clock,
+        positionSeconds: clock,
+        elapsedSeconds: clock,
+        stepIndex: (step = (step + 1) % 16),
+        bar: 1,
+      };
+    },
+    setMasteringState: () => {},
+    setMasterVolume: () => {},
+    setGrossBeatState: () => {},
+    updateMixerTrack: () => {},
+    syncMixerRouting: () => {},
+    getOrCreateMixerChannel: (id: number) => channels.get(id)!,
+    getMixerTrackPeak: (id: number) => (id === 1 || id === 3 ? 0.05 : 0),
+    startLiveInputMonitoring: (trackId: number) =>
+      f.monitor.start(
+        graphContext as unknown as AudioContext,
+        channels.get(trackId)!.input as unknown as AudioNode,
+        trackId,
+      ),
+    nativeMixerEffects: {
+      isPrepared: () => true,
+    },
+  };
+
+  // Sanity check: channel1Input itself still has active project instrument signal (> 0.14 RMS),
+  // which would fail the disable check if `input` tapped `channel1Input` directly.
+  assert.ok(channel1Input.signalAmplitude() / Math.sqrt(2) > 0.14);
+
+  const evidence = await runLiveInputGraphPreservationAcceptance(fakeEngine as any, { liveNativeInsert: false });
+  const baseline = evidence.baseline as { input: number; left: number };
+  const off = evidence.off as { input: number; left: number };
+  assert.ok(baseline.input > 0.02, `Expected monitored baseline.input > 0.02, got ${baseline.input}`);
+  assert.equal(off.input, 0, 'Monitored input tap must drop to 0 when monitoring stops despite active project instrument');
+  assert.ok(off.left > 0.01, 'Insert 1 output still carries active project instrument playback after monitoring stops');
+});
+
