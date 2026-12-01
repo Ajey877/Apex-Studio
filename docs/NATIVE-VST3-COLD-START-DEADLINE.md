@@ -71,10 +71,26 @@ That is a real property of the current latency contract, and it is why the
 observed failure rate is nonzero rather than zero. It is also why the failure is
 intermittent on one machine:
 
-| run | gate (5 reps) | 60-run diagnostic |
-| --- | --- | --- |
-| 46678708145 | PASS | 58/60 (tightest margin 0.33 ms) |
-| 46691800299 | FAIL (arm-probe) | 57/60 (failing reps 14, 29, 36) |
+| run | gate (5 reps) | 60-run diagnostic | tightest margin |
+| --- | --- | --- | --- |
+| 46678708145 | PASS | 58/60 | 0.33 ms |
+| 46691800299 | FAIL (arm-probe) | 57/60 (reps 14, 29, 36) | — |
+| 46703144923 | PASS | 59/60 (rep 6) | 2.33 ms |
+
+The last run is the clearest single case in the whole investigation, and it
+passed the gate. In the one failing repetition:
+
+```
+runIndex 6   dueOutputFrame 4096   currentOutputFrame 4096   framesBeforeDue 0
+worstTotalRoundTripMs 5   blockBudgetMs 21.33   worstMarginMs 16.33
+```
+
+**Every recorded round trip in that session fit the budget with 16 ms to spare,
+and the guard still fired.** The miss is not in any measured leg — it is the
+block that never came back in time to be measured at all. That is the signature
+of a cold-start scheduling stall (helper startup round trip in the same runs:
+39–49 ms), not of slow processing. `mainEventLoopLagDuringAudioMs` was 8.46 ms
+and no lag sample fell inside the block window.
 
 ## 5. What was fixed: the reason was unreachable
 
