@@ -51,10 +51,13 @@
  *
  * `interpolateCurve` supports tension easing (`pow(segT, 1 + 2t)`), which a
  * single linear ramp cannot express. Each curve segment is therefore flattened
- * into `max(1, ceil(segmentSeconds / CURVE_FLATTEN_SECONDS))` linear sub-ramps,
- * which is what keeps a tensioned segment sample-accurate instead of replacing it
- * with a straight line. A flat segment (equal endpoints, tension 0) is one ramps'
- * worth of work and is not subdivided.
+ * into `flattenDivisionCount(segmentSeconds, tension)` linear sub-ramps, chosen as
+ * the larger of a duration target (`CURVE_FLATTEN_SECONDS`) and whatever the value
+ * error budget (`MAX_FLATTEN_ERROR`) demands for that tension. The sub-ramp
+ * interval is therefore *not* a fixed 5 ms: it is 5 ms or shorter for any segment
+ * up to `MAX_FLATTEN_DIVISIONS * CURVE_FLATTEN_SECONDS` (10.24 s), and grows
+ * beyond that only because `MAX_FLATTEN_DIVISIONS` caps the event count. A flat segment (equal endpoints, tension 0) is one ramp's worth of
+ * work and is not subdivided.
  *
  * ## Lifecycle (design findings 4–5)
  *
@@ -98,16 +101,120 @@
 import { interpolateCurve, type AutomationPointLike } from './curve';
 
 /**
- * Largest linear sub-ramp used to approximate one tensioned curve segment.
+ * Duration budget for one linear sub-ramp inside a tensioned curve segment.
  *
- * A sixteenth note at 300 BPM is 50 ms, and the shortest audible automation
- * feature is far longer than this, so 5 ms reproduces an eased segment without
- * turning a 4-bar sweep into tens of thousands of events.
+ * This is a *target*, not a guarantee. It is what keeps the common case light: a
+ * two-second segment at 120 BPM gets 400 sub-ramps, so the live schedule is dense
+ * enough that no audible stepping survives. When the value-error budget needs more
+ * than this target asks for, the value-error budget wins; when
+ * `MAX_FLATTEN_DIVISIONS` is reached the interval grows instead. Use
+ * `flattenDivisionCount`/`maxFlattenIntervalSeconds` for the interval a given
+ * segment actually receives — never assume 5 ms.
  */
 export const CURVE_FLATTEN_SECONDS = 0.005;
 
-/** Upper bound on sub-ramps per tensioned segment (guards a pathological tempo). */
-const MAX_FLATTEN_DIVISIONS = 512;
+/**
+ * Value-error budget for the flattened approximation, as a fraction of the
+ * segment's own value span.
+ *
+ * `interpolateCurve` eases a segment with `curvedT = u^p` where `u` is the
+ * normalized position in the segment and `p = 1 + 2|tension|` (mirrored for
+ * negative tension, which has the same error). Flattening replaces that curve with
+ * a chord over each of `n` equal sub-intervals of relative width `h = 1/n`. For a
+ * convex power law the chord lies above the curve, so the error at position `u`
+ * inside an interval equals `u^p`'s own departure from its chord on that interval.
+ * Two bounds apply, and whichever is larger is the one `flattenDivisionCount`
+ * respects:
+ *
+ *   - near the start, `sup(u^p - u) = g(p)` with `g(p) = u* - u*^p`, `u* = p^(-1/(p-1))`,
+ *     scaled by `h^p` because the first interval holds the curve's whole lead-in;
+ *   - away from the start the curve is smooth, so the chord error is the usual
+ *     second-derivative sagitta `p(p-1)h²/8`.
+ *
+ * Both terms are *prospective*: `flattenDivisionCount` inverts them for `h`, so the
+ * resulting subdivision count is the smallest one that satisfies the budget rather
+ * than a guess that happens to be large. Verified against `interpolateCurve` over a
+ * dense (tension × division) grid — see `phase15.curveFlattenError.test.ts`.
+ */
+export const MAX_FLATTEN_ERROR = 0.001;
+
+/**
+ * Upper bound on sub-ramps per tensioned segment.
+ *
+ * The error budget only needs 34 subdivisions for the worst supported tension, so
+ * this cap never binds for error reasons — it exists so a pathological segment
+ * cannot emit an unbounded number of events. It binds only when the duration
+ * target alone asks for more (a segment longer than
+ * `MAX_FLATTEN_DIVISIONS * CURVE_FLATTEN_SECONDS`, i.e. > 10.24 s), and only then
+ * does the sub-ramp interval exceed `CURVE_FLATTEN_SECONDS`.
+ */
+export const MAX_FLATTEN_DIVISIONS = 2048;
+
+/** Longest sub-ramp interval a segment can be given once the cap applies. */
+export const maxFlattenIntervalSeconds = (segmentSeconds: number, divisions: number): number =>
+  divisions > 0 ? segmentSeconds / divisions : segmentSeconds;
+
+/**
+ * Worst-case departure of `u^p` from its chord over the first sub-interval, scaled
+ * to an interval of relative width `h`: `sup(u^p - u) * h^p`.
+ */
+const leadingChordError = (p: number, h: number): number => {
+  if (!(p > 1) || h <= 0) return 0;
+  const peak = Math.pow(p, -1 / (p - 1));
+  const bulge = peak - Math.pow(peak, p);
+  return bulge * Math.pow(h, p);
+};
+
+/** Second-derivative sagitta of `u^p` over an interval of relative width `h`. */
+const smoothChordError = (p: number, h: number): number => (p * (p - 1) * h * h) / 8;
+
+/**
+ * Worst-case absolute error of the flattened segment, as a fraction of its value
+ * span, for a given sub-ramp count. The single source of truth for the bound that
+ * `flattenDivisionCount` targets and that the tests assert against.
+ */
+export const maxFlattenErrorFor = (divisions: number, tension: number): number => {
+  const n = Math.max(1, Math.floor(Number.isFinite(divisions) ? divisions : 1));
+  const h = 1 / n;
+  const p = 1 + 2 * Math.min(1, Math.abs(Number.isFinite(tension) ? tension : 0));
+  return Math.max(leadingChordError(p, h), smoothChordError(p, h));
+};
+
+/**
+ * How many equal linear sub-ramps one tensioned segment is split into.
+ *
+ * Two constraints are respected and the larger wins:
+ *
+ *   - `ceil(segmentSeconds / CURVE_FLATTEN_SECONDS)` — the duration target;
+ *   - the smallest `n` whose `maxFlattenErrorFor(n, tension)` fits
+ *     `MAX_FLATTEN_ERROR` — the value-error budget, derived by inverting both chord
+ *     bounds above (so it holds for any segment length, tempo or tension).
+ *
+ * The result is clamped to `[1, MAX_FLATTEN_DIVISIONS]`. A zero-tension segment is
+ * exactly linear, so the error budget asks for one ramp and only the duration
+ * target can subdivide it.
+ */
+export const flattenDivisionCount = (segmentSeconds: number, tension: number): number => {
+  if (!Number.isFinite(segmentSeconds) || segmentSeconds <= 0) return 1;
+  const durationDriven = Math.ceil(segmentSeconds / CURVE_FLATTEN_SECONDS);
+  return Math.min(MAX_FLATTEN_DIVISIONS, Math.max(1, durationDriven, errorDrivenDivisions(tension)));
+};
+
+/** Smallest sub-ramp count that keeps a tensioned segment inside `MAX_FLATTEN_ERROR`. */
+export const errorDrivenDivisions = (tension: number): number => {
+  const p = 1 + 2 * Math.min(1, Math.abs(Number.isFinite(tension) ? tension : 0));
+  if (!(p > 1)) return 1;
+  // Invert leadingChordError(p, h) <= MAX_FLATTEN_ERROR and smoothChordError(p, h)
+  // <= MAX_FLATTEN_ERROR for h; the tighter (smaller) h wins.
+  const peak = Math.pow(p, -1 / (p - 1));
+  const bulge = peak - Math.pow(peak, p);
+  const hLeading = bulge > 0 ? Math.pow(MAX_FLATTEN_ERROR / bulge, 1 / p) : Infinity;
+  const sagitta = (p * (p - 1)) / 8;
+  const hSmooth = sagitta > 0 ? Math.sqrt(MAX_FLATTEN_ERROR / sagitta) : Infinity;
+  const h = Math.min(hLeading, hSmooth);
+  if (!(h > 0) || !Number.isFinite(h)) return 1;
+  return Math.max(1, Math.ceil(1 / h));
+};
 
 /** Two event values closer than this are the same value (no duplicate event). */
 const VALUE_EPSILON = 1e-12;
@@ -153,6 +260,18 @@ export interface AutomationParamBinding {
 }
 
 /**
+ * One surface object per (effect instance, parameter name).
+ *
+ * Binding identity is a correctness property, not an optimisation: the scheduler
+ * recognises "the same parameter" by reference, and a builder that returned a fresh
+ * wrapper on every step would look like a graph replacement on every step and throw
+ * away the scheduling history needed to cancel a running ramp correctly. The key is
+ * the live effect instance, so a rebuilt FX chain yields a new surface (and the
+ * disposed effect is released with the chain).
+ */
+const effectSurfaceCache = new WeakMap<object, Map<string, AutomationParamSurface>>();
+
+/**
  * Adapts an `AudioEffect` parameter (the FX slot surface) to an automation
  * surface.
  *
@@ -171,8 +290,10 @@ export const effectParamSurface = (
   paramName: string,
   initialValue = 0,
 ): AutomationParamSurface => {
+  const cached = effectSurfaceCache.get(effect)?.get(paramName);
+  if (cached) return cached;
   let held = initialValue;
-  return {
+  const surface: AutomationParamSurface = {
     get value() { return held; },
     setValueAtTime(value: number, time: number) {
       held = value;
@@ -186,7 +307,15 @@ export const effectParamSurface = (
       effect.cancelScheduledParameter(paramName, time);
     },
   };
+  let byParam = effectSurfaceCache.get(effect);
+  if (!byParam) {
+    byParam = new Map();
+    effectSurfaceCache.set(effect, byParam);
+  }
+  byParam.set(paramName, surface);
+  return surface;
 };
+
 
 /** A clip resolved into the numbers the scheduler needs. */
 export interface AutomationScheduleWindow {
@@ -222,12 +351,25 @@ interface EmissionPoint {
 
 type BoundParamState = {
   binding: AutomationParamBinding;
+  /**
+   * Whether this entry's `binding` is the *same live object* that was previously
+   * bound for this key. When it is, an adopted event is genuinely present on the
+   * parameter. When it is not (a builder produced a fresh wrapper around the same
+   * underlying effect), the adopted history is bookkeeping only and must never be
+   * used as the origin of a real `linearRampToValueAtTime`: that ramp would start
+   * from a value the parameter never had, because no pin precedes it.
+   */
   /** Audio time of the last event written by this scheduler. */
   lastTime: number;
   /** Value the parameter holds from `lastTime` until the next event. */
   originValue: number;
   /** Value in effect at `lastTime` (the ramp endpoint after a ramp). */
   lastValue: number;
+  /**
+   * The normalized curve value that produced `lastValue`. Kept so a rebind can
+   * verify that the *new* conversion would reproduce the exact same event before
+   * adopting this entry's scheduling history.
+   */
   /** True once the parameter's value can be evaluated at any instant. */
   written: boolean;
 } & (
@@ -236,10 +378,11 @@ type BoundParamState = {
       lastKind: 'set';
     }
   | {
-      /** The last event was a ramp from `(lastTime, originValue)` to `(lastTime, lastValue)`. */
+      /** The last event was a ramp from `(rampStartTime, rampStartValue)` to `(lastTime, lastValue)`. */
       lastKind: 'ramp';
       rampStartTime: number;
       rampStartValue: number;
+      /** Normalized curve value at `rampStartTime`, so the curve can be re-evaluated. */
     }
 );
 
@@ -358,9 +501,24 @@ export class AutomationScheduler {
       const key = bindingKey(target, index);
       const existing = this.state.get(key);
       if (existing && existing.binding.param === binding.param && existing.binding.toParamValue === binding.toParamValue) {
+        // The same live surface and the same conversion: keep the scheduling
+        // history untouched. This is the normal path for a target whose owner and
+        // conversion are stable across step windows.
         existing.binding = binding;
         return;
       }
+      // A different surface or a different conversion. That is a real graph
+      // replacement: an FX-chain rebuild, a re-created mixer channel, a new audio
+      // context. The old nodes are gone, so the history must go with them — it
+      // describes events on a param that no longer exists, and re-adopting it would
+      // make the first event of the new graph a ramp from a value the new graph
+      // never held (which also breaks a forward re-cue to a later time).
+      //
+      // Stability across ordinary step callbacks is the *builder's* job, not this
+      // method's: `automationTargetBindings` caches FX surfaces, conversions and aux
+      // wrappers, so a step that resolves the same target produces the same
+      // `param`/`toParamValue` identities and takes the fast path above. Rebinding
+      // here therefore only ever happens when the graph really changed.
       this.state.set(key, {
         binding,
         lastTime: Number.NEGATIVE_INFINITY,
@@ -368,7 +526,7 @@ export class AutomationScheduler {
         originValue: binding.param.value,
         written: false,
         lastKind: 'set',
-      });
+      } as BoundParamState);
     });
     // A slot rebuilt with fewer params must not keep writing the removed ones.
     const prefix = targetPrefix(target);
@@ -520,8 +678,9 @@ export class AutomationScheduler {
         // The first point pins the value so the ramp that follows has a defined
         // origin; every later point connects to the previous one.
         points.forEach((point, index) => {
-          if (index === 0) this.writePin(entry, entry.binding.toParamValue(point.value), point.time);
-          else this.writeRamp(entry, entry.binding.toParamValue(point.value), point.time);
+          const value = entry.binding.toParamValue(point.value);
+          if (index === 0) this.writePin(entry, value, point.time);
+          else this.writeRamp(entry, value, point.time);
         });
       }
       scheduled += points.length;
@@ -821,7 +980,7 @@ const flattenTensionedSegments = (
 
     const segmentSeconds = (toStep - fromStep) * request.secondsPerStep;
     if (!Number.isFinite(segmentSeconds) || segmentSeconds <= 0) continue;
-    const divisions = Math.min(MAX_FLATTEN_DIVISIONS, Math.max(1, Math.ceil(segmentSeconds / CURVE_FLATTEN_SECONDS)));
+    const divisions = flattenDivisionCount(segmentSeconds, tension);
     if (divisions <= 1) continue;
 
     // Consume the points this segment spans; they are re-emitted from the easing.

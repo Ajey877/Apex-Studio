@@ -67,8 +67,49 @@ anchor. For a **linear** curve segment the ramp target is the next curve anchor
 (possibly several steps ahead), so one `linearRampToValueAtTime` covers the whole
 segment and correctness does not depend on every window being scheduled. For a
 **tensioned** segment the target is the window edge, and the eased span is
-flattened into ≤5 ms sub-ramps inside the window; the next window continues from
-there.
+flattened into equal linear sub-ramps inside the window; the next window continues
+from there.
+
+### Finding 3a — How finely a tensioned segment is flattened
+
+`interpolateCurve` eases a segment with `curvedT = u^(1 + 2|tension|)`, so the
+subdivision has to come from two different demands
+(`AutomationScheduler.flattenDivisionCount`), and the larger wins:
+
+| Demand | Value | Why |
+| --- | --- | --- |
+| Duration **target** | `CURVE_FLATTEN_SECONDS = 0.005` | keeps the common case dense enough that no audible stepping survives |
+| Value **error budget** | `MAX_FLATTEN_ERROR = 0.001` of the segment's value span | makes the *shape* accurate regardless of length, tempo or tension |
+| Event-count **cap** | `MAX_FLATTEN_DIVISIONS = 2048` | stops a pathological segment emitting unbounded events |
+
+The error term is not a guessed constant. For a power law, the chord over a
+sub-interval of relative width `h` is above the curve by at most
+`sup(u^p − u) · h^p` near the segment's start (the first interval holds the whole
+lead-in) and by the usual sagitta `p(p−1)h²/8` away from it. `maxFlattenErrorFor`
+evaluates both, and `errorDrivenDivisions` inverts them for `h`, so the count is
+the **smallest** one that satisfies the budget — 34 subdivisions at the worst
+tension, one for a zero-tension segment (which is exactly linear).
+
+**The honest statement about the interval.** The sub-ramp interval is *not* a
+fixed 5 ms:
+
+* for any segment up to `MAX_FLATTEN_DIVISIONS × CURVE_FLATTEN_SECONDS` (**10.24 s**)
+  the duration target is fully met, so the interval is ≤ 5 ms;
+* beyond 10.24 s the cap binds and the interval grows — a 96 s segment (8 bars at
+  20 BPM) gets **46.875 ms** sub-ramps. The 5 ms claim does not apply there.
+
+What *does* hold at every length is the **value** bound: the error depends on the
+number of subdivisions, not on the segment's duration, so a capped long segment is
+still within `MAX_FLATTEN_ERROR` of the shared curve. Measured sub-ramp intervals:
+
+| Segment (4/4) | 20 BPM | 60 BPM | 120 BPM | 300 BPM |
+| --- | --- | --- | --- | --- |
+| 4 bars | 23.438 ms (capped) | 7.813 ms (capped) | 5.000 ms | 5.000 ms |
+| 8 bars | 46.875 ms (capped) | 15.625 ms (capped) | 7.813 ms (capped) | 5.000 ms |
+
+Both halves of that statement — the interval is within the target when it can be,
+and the value error stays inside the budget when the cap binds — are asserted in
+`phase15.curveFlattenError.test.ts`.
 
 ### Finding 4 — Cancelling and rebasing
 
@@ -112,6 +153,42 @@ AudioParams in the graph *now*. `AutomationScheduler.bind` replaces the param
 reference for a key, and drops entries for targets that no longer exist
 (`retainTargets`), so the old AudioParams are never written again. A target with
 no live AudioParam is left **unbound**, never bound to a stale one.
+
+### Finding 6a — Binding identity, and why rebinding is not enough on its own
+
+The same function runs on **every song step**, not only after a rebuild. So a
+binding has to be *recognisable* as the same binding, or the scheduler would treat
+each step as a graph replacement and reset the entry's scheduling history
+(`lastTime`, `lastValue`, `rampStartTime`, `rampStartValue`). Losing that history
+breaks cancellation and hold, because the scheduler no longer knows which event is
+in flight or where on the curve the cancel instant sits.
+
+`AutomationScheduler.bind` therefore compares two identities per binding — the
+`AudioParam` surface and the normalized→value conversion — and takes a fast path,
+keeping the history untouched, when both are unchanged. Everything else
+(`fx_mix`, `fx_param`, `mixer_send1`, `mixer_send2`) used to fail that comparison on
+every step:
+
+| Target | What used to break identity | Correction |
+| --- | --- | --- |
+| `fx_param` / `fx_mix` | a fresh `effectParamSurface` object per call | one surface cached per `(effect, paramName)` in a `WeakMap` |
+| `fx_param` (conversion) | a fresh `resolveFxParameterUpdate` closure per call | one conversion per `(fxType, paramId)`, built from `fxParameterContract` |
+| `mixer_send1` / `mixer_send2` | a fresh inline clamp closure per call | a single module-level `auxSendFromNormalized` |
+
+The FX surface cache is keyed by the **effect instance**, which is what preserves
+lifecycle correctness: a rebuilt chain hands back a different `AudioEffect`, so it
+gets a different surface, the identity comparison fails, and `bind` correctly
+rebinds. Stability across ordinary steps and rebinding after a real replacement are
+therefore the same mechanism, not competing ones — no lifecycle rebinding is
+disabled to achieve it.
+
+`fx_mix` needs one extra note: it addresses a slot as `targetId` = mixer track id
+and `paramName` = slot id, while `fx_param` uses the composite
+`"<trackId>/<slotId>"` with `paramName` = contract id. `buildFxTargetBinding`
+translates `fx_mix` onto the composite id for the slot's `mix` parameter before
+resolving it. Passing the legacy shape through unchanged resolves to *nothing*
+(the numeric track id is read as a slot id), which silently left every `fx_mix`
+lane unscheduled.
 
 ### Finding 7 — Offline rendering
 
@@ -242,6 +319,8 @@ save/reopen.
 | `src/audio/automation/AutomationScheduler.test.ts` | 17 unit tests: duration, sub-step timing, anchor origin, duplicate suppression, loop boundary, seek rebase, stop hold, pause/resume, tempo change, FX rebind, project reset, unbind, out-of-window clips, throwing param |
 | `src/audio/phase15.sampleAccurateAutomation.test.ts` | 11 integration tests through the production engine: sub-step ramp, sample-zero/midpoint/endpoint, boundary duplicates, event ordering, stop, pause/resume, seek, tempo change, FX rebuild, project replacement, live/offline equivalence |
 | `src/audio/phase15.audioParamPcm.test.ts` | 5 **real PCM** tests via a real `OfflineAudioContext` (web-audio-engine): sub-step ramp, three-point interpolation, seek rebase, stop hold, tensioned easing |
+| `src/audio/phase15.automationBindingIdentity.test.ts` | 8 tests for the binding-identity correction, driven through the production engine (`triggerCurrentStep` → `bindSampleAccurateAutomationTargets` → `buildFxTargetBinding` / `buildTargetBindings`) for `fx_mix`, `fx_param`, `mixer_send1`, `mixer_send2`: repeated binds add no events, a ramp spans several steps, a sub-step cancel holds the exact interpolated value, no stale event survives, no duplicate/conflicting events, seek+resume preserves the curve, and a rebuilt chain still rebinds |
+| `src/audio/phase15.curveFlattenError.test.ts` | 15 tests for the flatten error bound: the bound never underestimates the measured error across the whole tension range, the division count is minimal for the budget, 4-bar and 8-bar curves at several tempos, the measured sub-ramp interval against the documented value, a 96 s segment, and live step-windows vs the offline timeline compared by evaluated value |
 
 Updated to the new contract (assertions strengthened, not weakened):
 

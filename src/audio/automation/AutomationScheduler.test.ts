@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {
   AutomationScheduler,
   CURVE_FLATTEN_SECONDS,
+  flattenDivisionCount,
+  maxFlattenIntervalSeconds,
   type AutomationScheduleWindow,
 } from './AutomationScheduler';
 
@@ -192,7 +194,14 @@ describe('Phase 15 — AutomationScheduler', () => {
     });
 
     const ramps = param.events.filter(event => event.kind === 'ramp');
-    const expectedDivisions = Math.ceil((16 * SECONDS_PER_STEP) / CURVE_FLATTEN_SECONDS);
+    const expectedDivisions = flattenDivisionCount(16 * SECONDS_PER_STEP, 1);
+    // The division count is a *derived* quantity (duration target and value-error
+    // budget), so assert against the scheduler's own source of truth rather than a
+    // re-implementation of the formula, and then pin the interval it implies.
+    assert.ok(
+      maxFlattenIntervalSeconds(16 * SECONDS_PER_STEP, expectedDivisions) <= CURVE_FLATTEN_SECONDS + 1e-12,
+      'a 2 s segment is still inside the duration target',
+    );
     // One pin plus one sub-ramp per flattened division (the final sub-ramp is the
     // clip endpoint, so it is the same instant and value as the anchor).
     assert.ok(ramps.length >= expectedDivisions - 1, `expected >= ${expectedDivisions - 1} sub-ramps, got ${ramps.length}`);

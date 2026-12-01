@@ -47,7 +47,8 @@ import {
   panFromNormalized,
 } from '../parameterScaling';
 import { formatFxSlotTargetId, resolveFxParameterUpdate } from '../fxParameterControl';
-import type { MixerTrack } from '../../types/daw';
+import { SLOT_MIX_PARAMETER, fxParamValueFromNormalized, resolveFxParameterSpec } from '../fxParameterContract';
+import type { FxType, MixerTrack } from '../../types/daw';
 
 /**
  * Automation targets whose value reaches a stable, long-lived AudioParam and can
@@ -138,8 +139,11 @@ export const buildTargetBindings = (
       return surface(panParamOf(sources.mixerPanner), panFromNormalized);
     case 'mixer_send1':
     case 'mixer_send2':
-      // Aux send amounts are already linear 0..1 in the project model.
-      return surface(sources.auxSendGain?.gain, value => Math.max(0, Math.min(1, value)));
+      // Aux send amounts are already linear 0..1 in the project model. The
+      // conversion is a module-level function, not a per-call closure: the
+      // scheduler identifies a binding partly by conversion identity, so a fresh
+      // closure per step would look like a new binding and reset the ramp history.
+      return surface(sources.auxSendGain?.gain, auxSendFromNormalized);
     case 'channel_pan':
       return surface(panParamOf(sources.channelPanner), panFromNormalized);
     default:
@@ -166,11 +170,26 @@ export const buildFxTargetBinding = (
   mixerTracks: readonly MixerTrack[] | undefined,
   resolveEffect: (trackId: number, slotId: string) => AudioEffect | undefined,
 ): AutomationParamBinding[] => {
-  const probe = resolveFxParameterUpdate(mixerTracks, target.targetId, target.paramName, 0);
+  // `fx_mix` and `fx_param` address the same destination differently, and both
+  // shapes are live in existing projects (`AutomationTargetType`):
+  //
+  //   - `fx_mix`:  `targetId` = mixer track id, `paramName` = slot id;
+  //   - `fx_param`: `targetId` = `"<trackId>/<slotId>"` (or a bare slot id),
+  //     `paramName` = contract parameter id.
+  //
+  // `resolveFxParameterUpdate` speaks the `fx_param` shape, so an `fx_mix` target
+  // is translated onto the composite id for the slot's wet/dry mix. Passing it
+  // through unchanged is a silent no-op: the numeric track id is read as a *slot*
+  // id, no slot matches, and the lane produces no binding at all.
+  const resolutionTargetId = target.type === 'fx_mix'
+    ? formatFxSlotTargetId(Number(target.targetId), String(target.paramName ?? ''))
+    : target.targetId;
+  const resolutionParam = target.type === 'fx_mix' ? SLOT_MIX_PARAMETER.id : target.paramName;
+
+  const probe = resolveFxParameterUpdate(mixerTracks, resolutionTargetId, resolutionParam, 0);
   if (probe.status !== 'resolved') return [];
   const { update } = probe;
   const slotId = update.slotId;
-  void formatFxSlotTargetId(update.trackId, slotId);
 
   const effect = resolveEffect(update.trackId, slotId);
   if (!effect) return [];
@@ -191,16 +210,50 @@ export const buildFxTargetBinding = (
       toParamValue: fxMixFromNormalized,
     }];
   }
+  const toParamValue = fxContractConversion(update.fxType, update.paramId);
+  if (!toParamValue) return [];
   return [{
     param: effectParamSurface(effect, translate(update.paramId), update.value),
-    // The contract conversion is already applied by `resolveFxParameterUpdate`;
-    // the scheduler hands it a normalized value, so convert the same way here.
-    toParamValue: normalized => {
-      const resolution = resolveFxParameterUpdate(mixerTracks, target.targetId, target.paramName, normalized);
-      return resolution.status === 'resolved' ? resolution.update.value : update.value;
-    },
+    // The conversion is a stable function for the (FX family, parameter) pair, so
+    // the scheduler recognises the same binding across step windows and keeps its
+    // cancel/hold history.
+    toParamValue,
   }];
 };
+
+/**
+ * The normalized -> contract conversion for one FX family parameter.
+ *
+ * Cached per `(fxType, paramId)` so the identity is stable for as long as the
+ * contract is: the range comes from `fxParameterContract`, the same authority
+ * `resolveFxParameterUpdate` uses, so a lane and a hardware knob still cannot
+ * disagree. Returns `undefined` for a parameter with no contract range, which the
+ * caller treats as "no binding".
+ */
+const fxConversionCache = new Map<string, (normalized: number) => number>();
+
+const fxContractConversion = (
+  fxType: FxType,
+  paramId: string,
+): ((normalized: number) => number) | undefined => {
+  const key = `${fxType}\u0000${paramId}`;
+  const cached = fxConversionCache.get(key);
+  if (cached) return cached;
+  const spec = resolveFxParameterSpec(fxType, paramId);
+  if (!spec) return undefined;
+  const convert = (normalized: number): number => {
+    const value = fxParamValueFromNormalized(fxType, paramId, normalized);
+    return value === null ? spec.default : value;
+  };
+  fxConversionCache.set(key, convert);
+  return convert;
+};
+
+/**
+ * Aux sends are linear 0..1 in the project model, so the conversion only clamps.
+ * Kept at module scope so the scheduler can compare it by reference.
+ */
+const auxSendFromNormalized = (value: number): number => Math.max(0, Math.min(1, value));
 
 /** The slot's current wet/dry mix, used as the initial hold of an FX surface. */
 const effectMixFallback = (effect: AudioEffect): number => 1;
