@@ -659,10 +659,17 @@ describe('Phase 81: automation is evaluated continuously during playback', () =>
     // reports the last *scheduled* event while the lookup-ahead has already
     // reached the next window. The audible value at each step is the envelope
     // evaluated at that step's audio time — which is the stronger claim.
+    // The take is anchored at the live context's clock, exactly as playback is:
+    // automation is never scheduled *before* the graph that owns the AudioParam was
+    // built. Anchoring at 0 instead would place a ramp behind the chain's own
+    // construction write (`setValueAtTime(-18, ctx.currentTime)`), which is not a
+    // timeline the engine can produce — and would evaluate that stale write as if
+    // it were part of the lane.
+    const takeOrigin = engine.ctx.currentTime;
     for (let step = 0; step <= 64; step += 8) {
       engine.currentBar = Math.floor(step / 16) + 1;
       engine.currentStep = step % 16;
-      const audioTime = step * 0.125;
+      const audioTime = takeOrigin + step * 0.125;
       engine.triggerCurrentStep(audioTime);
       observed.push(param.valueAt(audioTime));
     }
