@@ -40,6 +40,7 @@ import vm from 'node:vm';
 import {
   VST3_FX_WORKLET_SOURCE, VST3_FX_BLOCK_FRAMES, VST3_FX_PIPELINE_FRAMES,
   NativeVst3EffectRuntime, getVst3MixerEffectDiagnostics,
+  getNativeVst3MixerEffectSmokeTiming, resetNativeVst3MixerEffectSmokeTiming,
 } from './nativeVst3EffectRuntime';
 import type { FxSlot, MixerTrack } from '../types/daw';
 import type { Vst3Bridge, Vst3Effect } from './nativeVst3Types';
@@ -696,6 +697,130 @@ test('10. the real runtime disposes a faulted entry, the next Play prepares a fr
     assert.equal(fatal.length, 1, 'processing through the fresh entry reported no new failure');
     assert.equal(runtime.isPrepared(recoveryTrack.id, recoverySlot.id, context, recoveryEffect), true,
       'the fresh entry is still prepared after processing a block');
+  } finally {
+    restore();
+  }
+});
+
+/**
+ * Test 11. The latch reason must reach the timing buffer the acceptance reads.
+ *
+ * Why this exists. The packaged gate's warmup evidence is built from TWO separate
+ * sources that are easy to conflate:
+ *
+ *   - `getVst3MixerEffectDiagnostics()` - the UI feed; one entry per (track, slot),
+ *     replaced rather than appended.
+ *   - `getNativeVst3MixerEffectSmokeTiming()` - the append-only timing buffer that
+ *     `measureNativeVst3MonitoringCoexistence` reads as `rendererEvents`.
+ *
+ * Only `type: 'profile'` messages were ever written into the timing buffer. The
+ * worklet's `type: 'failure'` message - the one carrying WHY it stopped - reached the
+ * UI feed and `onFatal`, but never the timing buffer. That is not theoretical: Desktop
+ * Validation run 46678708145 failed a repetition reporting
+ *
+ *   deadlineMisses=1
+ *   nativeDiagnostics=[{message: "... missed its real-time processing deadline ..."}]
+ *   failureReasons=[]
+ *
+ * The evidence named a guard firing and could not state its reason, in the one run
+ * where that mattered. The count and the reason came from different buffers and only
+ * one was populated.
+ *
+ * This test changes no fail-closed behaviour. The runtime must still fault, still
+ * report, and still dispose; what is pinned is only that the reason is OBSERVABLE in
+ * the buffer the acceptance actually reads.
+ */
+test('11. the latch reason reaches the timing buffer the acceptance reads', async () => {
+  const originalNode = (globalThis as any).AudioWorkletNode;
+  const originalDesktop = (globalThis as any).desktopApp;
+  const workspaces: Array<() => void> = [];
+  const restore = () => { while (workspaces.length) workspaces.pop()!(); };
+  try {
+    // Timing is recorded only for a smoke/timing session, which is how the packaged
+    // acceptance runs. Nothing else about the runtime is altered.
+    (globalThis as any).desktopApp = { ...(originalDesktop ?? {}), smokeTimings: true };
+    workspaces.push(() => {
+      if (originalDesktop === undefined) delete (globalThis as any).desktopApp;
+      else (globalThis as any).desktopApp = originalDesktop;
+    });
+    resetNativeVst3MixerEffectSmokeTiming();
+
+    const nodes: any[] = [];
+    class PassiveWorkletNode {
+      port: any;
+      onprocessorerror: (() => void) | null = null;
+      disconnected = false;
+      constructor(_context: any, _name: string, _options: any) {
+        const port: any = {
+          onmessage: null, sent: [], closed: false,
+          postMessage: (message: any) => {
+            port.sent.push(message);
+            if (message?.type === 'stop') queueMicrotask(() => port.onmessage?.({
+              data: { type: 'stop-ack', sequence: null, reason: message.reason },
+            }));
+          },
+          close: () => { port.closed = true; },
+        };
+        this.port = port;
+        nodes.push(this);
+      }
+      disconnect() { this.disconnected = true; }
+    }
+    (globalThis as any).AudioWorkletNode = PassiveWorkletNode;
+    workspaces.push(() => { (globalThis as any).AudioWorkletNode = originalNode; });
+
+    const bridge: Vst3Bridge = {
+      paths: async () => [], choosePath: async () => null,
+      discover: async () => ({ plugins: [], errors: [] }),
+      discoverEffects: async () => ({ plugins: [], errors: [] }),
+      inspect: async () => { throw new Error('unused'); },
+      inspectEffect: async () => recoveryEffect,
+      describeEffect: async () => ({ parameters: [], controllerAvailable: false }),
+      describe: async () => ({ parameters: [], controllerAvailable: false }),
+      parameters: async () => [],
+      open: async () => ({ id: 'session-1', latencySamples: 0 }),
+      process: async () => new Float32Array(),
+      processAudio: async () => new Float32Array(VST3_FX_BLOCK_FRAMES * 2).fill(0.25),
+      close: async () => {},
+    };
+    const context: any = {
+      sampleRate: 48000, currentTime: 0, state: 'running',
+      audioWorklet: { addModule: async () => {} },
+    };
+    const runtime = new NativeVst3EffectRuntime(() => {}, () => bridge);
+    await runtime.ensureTracksPrepared([recoveryTrack], context);
+    assert.equal(nodes.length, 1, 'the runtime constructed exactly one worklet node');
+    const node = nodes[0];
+    assert.equal(typeof node.port.onmessage, 'function',
+      'the runtime installed a control-port handler');
+
+    // The failure text comes from the SHIPPED worklet, captured by driving its real
+    // guard - not retyped here, so it cannot drift from production.
+    const latch = loadShippedWorklet();
+    driveToMissedDueFrame(latch);
+    const shippedFailure = latch.failureReason;
+    assert.equal(shippedFailure, PENDING_DEADLINE_MISSED,
+      'the shipped worklet still reports the production failure text');
+
+    node.port.onmessage({ data: { type: 'failure', reason: shippedFailure } });
+
+    // The reason must be present in the timing buffer, attributed to this slot, at the
+    // event name the measurement filters on. `deadlineMisses` counts `profile` events
+    // and cannot substitute for this.
+    const timing = getNativeVst3MixerEffectSmokeTiming()
+      .filter(event => event.trackId === recoveryTrack.id && event.slotId === recoverySlot.id);
+    const failures = timing.filter(event => event.event === 'failure');
+    assert.equal(failures.length, 1,
+      'the latch is recorded in the timing buffer exactly once');
+    assert.equal(failures[0].reason, shippedFailure,
+      'the recorded reason is the production text, not a placeholder');
+    assert.equal(typeof failures[0].rendererAtMs, 'number',
+      'the event is timestamped like every other recorded timing event');
+
+    // And the existing fail-closed consequences still hold: recording the reason must
+    // not have turned the latch into something recoverable in-session.
+    assert.equal(runtime.isPrepared(recoveryTrack.id, recoverySlot.id, context, recoveryEffect), false,
+      'the insert is still latched, not revived by the extra recording');
   } finally {
     restore();
   }
