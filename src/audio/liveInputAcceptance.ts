@@ -741,6 +741,23 @@ export async function measureNativeVst3MonitoringCoexistence(engine: typeof audi
       helperStartup: snapshot?.main?.helperStartup ?? null,
       workletSubmissions: countEvents('worklet-submit'),
       deadlineMisses: countEvents('pending-deadline-miss'),
+      /**
+       * Why the insert stopped, when the worklet latched. `deadlineMisses` counts
+       * the guard's reports; this carries the text the worklet itself posted with
+       * `type: 'failure'`, so a reader no longer has to infer which fail-closed path
+       * fired from a count alone.
+       *
+       * The two can disagree, and that disagreement is the point: a latch reported
+       * through the failure path but with no `pending-deadline-miss` profile event is
+       * either a different fail-closed path or a profile event that never reached the
+       * collector. Reporting `failureReasons` separately keeps the count honest
+       * instead of letting one number imply the other.
+       */
+      failureReasons: rendererEvents
+        .filter(event => event.event === 'failure')
+        .map(event => String(event.reason ?? ''))
+        .filter(reason => reason.length > 0)
+        .slice(0, 4),
       cancelledAtStop: countEvents('renderer-request-cancelled-at-stop'),
     },
     pcm: { insertInputRms: analyserRms(probe.inputTap), insertOutputRms: analyserRms(probe.outputTap) },

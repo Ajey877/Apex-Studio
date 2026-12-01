@@ -169,3 +169,63 @@ test('all three capture points produce the same field set', async () => {
     .map(at => Object.keys(coldStartFrom(native, at)).sort().join(','));
   assert.equal(new Set(shapes).size, 1, 'every capture point exposes identical fields');
 });
+
+// --- the latch reason must survive separately from the guard count ----------------
+
+/**
+ * The case from Desktop Validation run 46601758106 (job 142512139840), which this
+ * pins so it cannot recur silently:
+ *
+ *   deadlineMisses=1  nativeFailures=0  failureMessages=[]  missPhases=[]
+ *
+ * The insert had latched — `processedBlocks` was frozen at 2 across the whole 60 s
+ * warm-up — yet the evidence carried a guard *count* with no guard *event*, an empty
+ * miss-phase list, and no `failureMessages` entry. A reader could see that something
+ * stopped and nothing about why: the count and the reason contradicted each other and
+ * neither was traceable to the worklet's own words.
+ *
+ * These assertions are about what the evidence must ALWAYS carry. They do not assert
+ * anything about how often a deadline is missed, and they cannot make a real miss
+ * pass.
+ */
+test('the latch reason is reported separately from the guard count, and neither is faked', async () => {
+  const reason = 'Native effect missed its real-time processing deadline; playback stopped rather than replaying stale PCM.';
+  const latchedWithNoGuardEvent = {
+    ...midSessionNative(),
+    // The failing run's exact shape: a count with no event behind it.
+    deadlineMisses: 1,
+    deadlineMissEvents: [],
+    missedSequences: [],
+    failureReasons: [reason],
+  };
+
+  const snapshot = coldStartFrom(latchedWithNoGuardEvent, 'warmup');
+  assert.deepEqual(snapshot.failureReasons, [reason],
+    'the worklet latch reason is carried even when no guard profile event arrived');
+  assert.equal(snapshot.deadlineMisses, undefined,
+    'coldStartFrom does not invent a guard count it was not given');
+  assert.deepEqual(snapshot.deadlineMissEvents, [],
+    'an absent guard event stays absent rather than being synthesized from the count');
+
+  // A measurement that never reported a reason must stay visibly absent, not become
+  // an empty string or a placeholder that reads like "no failure".
+  const withoutReason = coldStartFrom({ ...midSessionNative(), failureReasons: [] }, 'warmup');
+  assert.deepEqual(withoutReason.failureReasons, []);
+
+  // And the extractor must not fabricate one when the field is missing entirely.
+  const missing = coldStartFrom(midSessionNative(), 'warmup');
+  assert.deepEqual(missing.failureReasons, []);
+});
+
+test('failureReasons is present at every capture point, including the failure one', () => {
+  // The defect class this prevents: a diagnostic added to the warm-up path but not to
+  // the failure path, so the run that actually failed reports the least.
+  const native = { ...midSessionNative(), failureReasons: ['latched'] };
+  for (const at of ['warmup', 'afterMonitoring', 'failure']) {
+    const snapshot = coldStartFrom(native, at);
+    assert.ok(Array.isArray(snapshot.failureReasons),
+      `failureReasons must be an array at ${at}`);
+    assert.deepEqual(snapshot.failureReasons, ['latched'],
+      `the reason must reach the ${at} capture`);
+  }
+});
