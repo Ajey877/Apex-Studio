@@ -28,6 +28,11 @@ export function coldStartFrom(native, capturedAt) {
     blocksAroundMiss: source.blocksAroundMiss ?? [],
     missedSequences: source.missedSequences ?? [],
     deadlineMissEvents: source.deadlineMissEvents ?? [],
+    // The worklet's own latch reason. `deadlineMisses` is a count; a latch that was
+    // reported through the failure path without a matching guard profile event leaves
+    // that count at 0 while the insert is still dead. Carrying the reason keeps the
+    // two from being read as one number that means both.
+    failureReasons: source.failureReasons ?? [],
     mainRecordedSequences: source.mainRecordedSequences ?? [],
     // Whether the AudioWorklet actually accepted the results these timings were
     // built from. A run whose blocks were rejected has no valid round trips or

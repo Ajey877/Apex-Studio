@@ -414,6 +414,7 @@ async function runOnce(runIndex, collector) {
       timeoutMs: warmupTimeoutMs, prepared: warmup.native.prepared,
       processedBlocks: warmup.native.processedBlocks, priorBlocks,
       runtimeIds: warmup.native.runtimeIds, deadlineMisses: warmup.native.deadlineMisses,
+      failureReasons: warmup.native.failureReasons ?? [],
       nativeFailures: warmup.native.failures,
       nativeServiceSessionCount: warmup.native.nativeServiceSessionCount };
     assert.equal(warmupOk, true,
@@ -424,6 +425,10 @@ async function runOnce(runIndex, collector) {
       + `processedBlocks=${warmup.native.processedBlocks} priorBlocks=${priorBlocks} `
       + `runtimeIds=${JSON.stringify(warmup.native.runtimeIds)} `
       + `deadlineMisses=${warmup.native.deadlineMisses} `
+      // The guard's count alone cannot say which fail-closed path fired. The worklet
+      // posts the reason with the latch, so report it beside the count rather than
+      // leaving a reader to infer it (and rather than silently contradicting it).
+      + `failureReasons=${JSON.stringify(warmup.native.failureReasons)} `
       + `nativeFailures=${warmup.native.failures} `
       + `failureMessages=${JSON.stringify(warmup.native.failureMessages)} `
       + `nativeDiagnostics=${JSON.stringify(warmup.diagnostics)} `

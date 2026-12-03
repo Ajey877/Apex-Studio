@@ -656,7 +656,18 @@ export class NativeVst3EffectRuntime {
           ...(sequence === undefined ? {} : { requestId: `${entry.runtimeId}:${sequence}` }) });
         return;
       }
-      if (message?.type === 'failure') { this.fail(entry, String(message.reason || 'Native effect worklet failed.')); return; }
+      if (message?.type === 'failure') {
+        // Record the latch reason before failing. The guard's own profile event says
+        // which sample tripped it; this says why the worklet gave up, and the count of
+        // guard events cannot stand in for it - the packaged gate was observed
+        // reporting `deadlineMisses=1` with no reachable reason at all, because only
+        // `profile` messages were ever recorded here. Same string the failure path
+        // uses, so the two can never disagree.
+        const reason = String(message.reason || 'Native effect worklet failed.');
+        recordMixerFxSmokeEvent({ event: 'failure', trackId, slotId: slot.id, reason });
+        this.fail(entry, reason);
+        return;
+      }
       if (message?.type === 'process' && entry.liveAudioBound) {
         this.fail(entry, 'Native effect process arrived on the renderer control port after live audio bind.');
         return;
