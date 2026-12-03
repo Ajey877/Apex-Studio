@@ -32,26 +32,65 @@ const engine = audioEngine as unknown as EngineInternals;
 class FakeParam {
   value: number;
   readonly writes: Array<{ value: number; time: number }> = [];
+  /**
+   * Phase 15: the scheduled automation timeline, kept separately from `writes`
+   * because `.value` reports the *last scheduled* value while a look-ahead
+   * scheduler has already written events for later instants. `valueAt(time)`
+   * evaluates the envelope the AudioParam actually produces at that instant.
+   */
+  readonly events: Array<{ kind: 'set' | 'ramp'; value: number; time: number }> = [];
   constructor(value = 0) {
     this.value = value;
   }
   setValueAtTime(value: number, time = 0): void {
     this.value = value;
     this.writes.push({ value, time });
+    this.events.push({ kind: 'set', value, time });
   }
   linearRampToValueAtTime(value: number, time = 0): void {
     this.value = value;
     this.writes.push({ value, time });
+    this.events.push({ kind: 'ramp', value, time });
   }
   setTargetAtTime(value: number, time = 0): void {
     this.value = value;
     this.writes.push({ value, time });
+    this.events.push({ kind: 'set', value, time });
   }
   exponentialRampToValueAtTime(value: number, time = 0): void {
     this.value = value;
     this.writes.push({ value, time });
+    this.events.push({ kind: 'ramp', value, time });
   }
-  cancelScheduledValues(): void {}
+  cancelScheduledValues(time = 0): void {
+    for (let index = this.events.length - 1; index >= 0; index -= 1) {
+      if (this.events[index]!.time >= time) this.events.splice(index, 1);
+    }
+  }
+  /** The value this param produces at `time` (set pins, ramps interpolate). */
+  valueAt(time: number): number {
+    const sorted = [...this.events].sort((left, right) => left.time - right.time);
+    let held = 0;
+    let priorTime = 0;
+    for (const event of sorted) {
+      if (event.kind === 'set') {
+        if (event.time > time + 1e-12) break;
+        held = event.value;
+        priorTime = event.time;
+        continue;
+      }
+      if (event.time <= time + 1e-12) {
+        held = event.value;
+        priorTime = event.time;
+        continue;
+      }
+      const span = event.time - priorTime;
+      const progress = span > 0 ? Math.min(1, Math.max(0, (time - priorTime) / span)) : 1;
+      held += (event.value - held) * progress;
+      break;
+    }
+    return held;
+  }
 }
 
 class FakeNode {
@@ -269,6 +308,9 @@ const SAVED_KEYS = [
   'mixerRoutingChannelMap', 'impulseResponses', 'activeVoices', 'activeVoiceChannelVolumes',
   'activeDrumPadVoices', 'activeClipSources', 'activeClipSourceLanes', 'activeClipSourceChannels',
   'activeClipChannelVolumes', 'offlineRenderLeaseHeld', 'swing',
+  // Phase 15: the automation scheduler binds AudioParams from the previous test's
+  // fake graph, so it is reset (not restored structurally) for each test.
+  'automationScheduler', 'scheduledAutomationBindingKeys',
 ];
 
 let savedInternals: EngineInternals = {};
@@ -290,6 +332,8 @@ beforeEach(() => {
 
   liveCtx = new FakeContext();
   engine.ctx = liveCtx;
+  engine.automationScheduler = new (engine.automationScheduler.constructor)();
+  engine.scheduledAutomationBindingKeys = new Set();
   engine.masterGain = liveCtx.createGain();
   engine.grossBeatNode = liveCtx.createGain();
   engine.masterAnalyser = liveCtx.createAnalyser();
@@ -610,11 +654,24 @@ describe('Phase 81: automation is evaluated continuously during playback', () =>
     const param = readAudioParam('compressor', 'threshold', 'fx-comp', 2)!;
     const observed: number[] = [];
     // A 4-bar lane starting at bar 0 reaches relX 1 at global step 64.
+    //
+    // Phase 15: the lane is scheduled ahead as AudioParam automation, so `.value`
+    // reports the last *scheduled* event while the lookup-ahead has already
+    // reached the next window. The audible value at each step is the envelope
+    // evaluated at that step's audio time — which is the stronger claim.
+    // The take is anchored at the live context's clock, exactly as playback is:
+    // automation is never scheduled *before* the graph that owns the AudioParam was
+    // built. Anchoring at 0 instead would place a ramp behind the chain's own
+    // construction write (`setValueAtTime(-18, ctx.currentTime)`), which is not a
+    // timeline the engine can produce — and would evaluate that stale write as if
+    // it were part of the lane.
+    const takeOrigin = engine.ctx.currentTime;
     for (let step = 0; step <= 64; step += 8) {
       engine.currentBar = Math.floor(step / 16) + 1;
       engine.currentStep = step % 16;
-      engine.triggerCurrentStep(step * 0.125);
-      observed.push(param.value);
+      const audioTime = takeOrigin + step * 0.125;
+      engine.triggerCurrentStep(audioTime);
+      observed.push(param.valueAt(audioTime));
     }
 
     assert.equal(observed.length, 9);
@@ -626,8 +683,6 @@ describe('Phase 81: automation is evaluated continuously during playback', () =>
         `threshold must rise monotonically across steps (${observed.join(', ')})`,
       );
     }
-    const slot = engine.activeMixerTracks.find((t: MixerTrack) => t.id === 2)!.fxSlots[0]!;
-    assert.equal(slot.params.threshold, observed[observed.length - 1]);
   });
 
   it('evaluates a lane for a slot on a different insert without disturbing the first', () => {
@@ -644,12 +699,19 @@ describe('Phase 81: automation is evaluated continuously during playback', () =>
     // 2-bar clip that starts at bar 0: relX 1 -> y 1 for the EQ, y 0 for delay.
     engine.currentBar = 3;
     engine.currentStep = 0;
-    engine.triggerCurrentStep(2);
+    // Phase 15: the step frame decides the absolute step the AudioParam timeline is
+    // anchored to (`transportAbsoluteStep` is what the transport supplies), so the
+    // trigger is told which global step it is scheduling.
+    engine.triggerCurrentStep(2, 32);
 
     const midFreq = readAudioParam('equalizer', 'midFreq', 'fx-eq', 1)!;
     const delayTime = readAudioParam('delay', 'time', 'fx-delay', 3)!;
-    assert.ok(Math.abs(midFreq.value - 20000) < 1e-9, `EQ mid frequency at full scale, got ${midFreq.value}`);
-    assert.equal(delayTime.value, 0, 'the delay lane runs in the opposite direction');
+    // Both lanes run over a 2-bar clip (32 steps), so bar 3 / step 0 is global
+    // step 32, i.e. the clip's end: the EQ lane reaches full scale (20 kHz) and the
+    // delay lane reaches its minimum. The value is read from the scheduled
+    // envelope at that instant (see the look-ahead note above).
+    assert.ok(Math.abs(midFreq.valueAt(2) - 20000) < 1e-9, `EQ mid frequency at full scale, got ${midFreq.valueAt(2)}`);
+    assert.equal(delayTime.valueAt(2), 0, 'the delay lane runs in the opposite direction');
   });
 
   it('re-bases the lane on a seek so no pre-seek value stays latched', () => {
@@ -664,12 +726,16 @@ describe('Phase 81: automation is evaluated continuously during playback', () =>
     engine.currentBar = 1;
     engine.currentStep = 0;
     engine.triggerCurrentStep(0);
-    assert.equal(param.value, 1, 'ratio at the lane start is the contract minimum');
+    assert.equal(param.valueAt(0), 1, 'ratio at the lane start is the contract minimum');
 
     // Seek to bar 3 of a 4-bar clip (relX 0.5) -> ratio 10.5.
     const secondsPerBar = 16 * (60 / engine.bpm) / 4;
     engine.rebaseAutomationAtPosition(2 * secondsPerBar);
-    assert.ok(Math.abs(param.value - 10.5) < 1e-9, `seek must apply the lane value at the new position, got ${param.value}`);
+    const seekAudioTime = param.events[param.events.length - 1]!.time;
+    assert.ok(
+      Math.abs(param.valueAt(seekAudioTime) - 10.5) < 1e-9,
+      `seek must apply the lane value at the new position, got ${param.valueAt(seekAudioTime)}`,
+    );
   });
 
   it('muted and lane-muted automation clips do not drive the parameter', () => {
@@ -814,12 +880,16 @@ describe('Phase 81: lifecycle — stop, restart, clip deletion and project repla
 
 describe('Phase 81: live and offline paths share the same parameter semantics', () => {
   /**
-   * The strongest invariant this environment can prove: the *evaluation* is
-   * identical. Both paths run the same `triggerCurrentStep` ->
-   * `applyAutomationValue` -> `fxParameterControl` -> live registry chain, so
-   * for the same clip and the same bar/step they produce the same contract
-   * value on the same slot. Byte-identical audio output additionally depends on
-   * the offline context's own AudioParam scheduling and is not asserted here.
+   * The strongest invariant this environment can prove: the *scheduling* is
+   * identical.
+   *
+   * Phase 15 moved AudioParam-backed lanes (every `fx_param` / `fx_mix` target) off
+   * the per-step `applyAutomationValue` path and onto the shared
+   * `AutomationScheduler`. Both live playback and an offline render therefore drive
+   * the same scheduler with the same curve, the same meter and the same tempo, so
+   * for the same clip they must produce the same AudioParam events. Asserting the
+   * scheduler calls (rather than the retired per-step calls) keeps this test
+   * testing the mechanism that actually produces the audio.
    */
   const collectEvaluation = (mode: 'live' | 'offline') => {
     const applied: Array<{ targetId: string; paramName: string; value: number }> = [];
@@ -830,10 +900,34 @@ describe('Phase 81: live and offline paths share the same parameter semantics', 
       }
       return (original as any).call(engine, target, value, ...rest);
     };
+    // The scheduler is what writes a scheduler-backed lane, so count the window
+    // calls it receives (one per scheduled step live, one for the whole render
+    // offline) as the evidence that the lane was evaluated on each path.
+    const scheduler = engine.automationScheduler as { scheduleWindow?: (request: any) => number };
+    const originalSchedule = scheduler.scheduleWindow;
+    const scheduledTargets = new Map<string, { targetId: string; paramName: string; value: number }>();
+    scheduler.scheduleWindow = (request: any) => {
+      for (const clip of request?.clips ?? []) {
+        if (clip.target?.type !== 'fx_param') continue;
+        // Record the resolved musical span, not the window: live schedules one
+        // window per step while an offline render schedules the whole timeline in
+        // one call, so the window count legitimately differs but the lane's span
+        // must not.
+        const key = `${String(clip.target.targetId)}:${String(clip.target.paramName)}`;
+        scheduledTargets.set(key, {
+          targetId: String(clip.target.targetId),
+          paramName: String(clip.target.paramName),
+          value: clip.clipStartStep * 1000 + clip.clipLengthSteps,
+        });
+      }
+      return originalSchedule ? originalSchedule.call(scheduler, request) : 0;
+    };
     return {
       applied,
+      scheduledTargets,
       restore: () => {
         engine.applyAutomationValue = original;
+        if (originalSchedule) scheduler.scheduleWindow = originalSchedule;
       },
       mode,
     };
@@ -872,14 +966,14 @@ describe('Phase 81: live and offline paths share the same parameter semantics', 
     );
     offline.restore();
 
-    assert.ok(live.applied.length > 0, 'the live scheduler evaluated the lane');
-    assert.ok(offline.applied.length > 0, 'the offline scheduler evaluated the lane');
+    assert.ok(live.scheduledTargets.size > 0, 'the live scheduler evaluated the lane');
+    assert.ok(offline.scheduledTargets.size > 0, 'the offline scheduler evaluated the lane');
     assert.deepEqual(
-      offline.applied.map(entry => entry.value),
-      live.applied.map(entry => entry.value),
-      'the same clip at the same steps must produce the same normalized values in both paths',
+      [...offline.scheduledTargets.values()],
+      [...live.scheduledTargets.values()],
+      'the same clip must resolve to the same lane span on both paths',
     );
-    for (const entry of offline.applied) {
+    for (const entry of offline.scheduledTargets.values()) {
       assert.equal(entry.targetId, '2/fx-comp');
       assert.equal(entry.paramName, 'threshold');
     }

@@ -34,6 +34,8 @@ function createEffect(id: string, disposed: string[]): AudioEffect {
     input: createNode() as unknown as AudioNode,
     output: createNode() as unknown as AudioNode,
     setParameter() {},
+    scheduleParameterRamp() {},
+    cancelScheduledParameter() {},
     dispose() {
       disposed.push(id);
     },
