@@ -2,7 +2,7 @@ import { snapBarPosition } from './playlistClipOperations';
 
 export interface AudioDropPlacementBounds {
   totalBars: number;
-  gridBars?: number;
+  gridBars?: number | null;
   maxTracks?: number;
 }
 
@@ -120,11 +120,23 @@ export function resolveAudioDropStartBar(
   const requestedStart = Math.max(0, Number.isFinite(requestedStartBar) ? requestedStartBar : 0);
   const maxStart = Math.max(0, totalBars - lengthBars);
   const boundedStart = Math.min(requestedStart, maxStart);
+
+  if (gridBars === null) {
+    const unsnapped = Number(boundedStart.toFixed(6));
+    return unsnapped <= maxStart ? Math.max(0, unsnapped) : Math.max(0, boundedStart);
+  }
+  if (!Number.isFinite(gridBars) || gridBars <= 0) {
+    throw new Error('Grid size must be greater than zero');
+  }
+
   const snappedStart = snapBarPosition(boundedStart, gridBars);
 
   if (snappedStart <= maxStart) return snappedStart;
 
-  return Math.max(0, Math.floor((maxStart / gridBars) + 1e-9) * gridBars);
+  const floorUnits = Math.floor((maxStart / gridBars) + 1e-9);
+  const floored = Number((floorUnits * gridBars).toFixed(6));
+  if (floored <= maxStart) return Math.max(0, floored);
+  return Math.max(0, Number((Math.max(0, floorUnits - 1) * gridBars).toFixed(6)));
 }
 
 /**

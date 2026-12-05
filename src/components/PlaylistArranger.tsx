@@ -49,7 +49,6 @@ import {
   isPlaylistClipAudioUnavailable
 } from '../state/audioAssetAvailability';
 import {
-  DEFAULT_GRID_BARS,
   createFullPatternPlaylistClip,
   setPlaylistClipPattern,
   deletePlaylistClip,
@@ -69,6 +68,16 @@ import {
   findAutomationPointIndexNearX,
   resolveAddNodePosition,
 } from './playlistClipOperations';
+import {
+  DEFAULT_PLAYLIST_SNAP_PRESET,
+  PLAYLIST_SNAP_OPTIONS,
+  type PlaylistSnapPreset,
+  resolveAutomationSnapSteps,
+  resolveGridPlacementBar,
+  resolveMinClipLengthBars,
+  resolveSnapGridBars,
+  resolveSubBarGridFractions,
+} from './playlistSnap';
 import {
   resolvePlaylistDropPlacement,
   resolvePlaylistClipMove,
@@ -169,7 +178,6 @@ const BAR_WIDTH = 96;
 /** Bounced stems are at least this long; longer channel content extends the stem. */
 const MIN_BOUNCE_BARS = 4;
 const TRACK_HEIGHT = 64;
-const MIN_CLIP_LENGTH = DEFAULT_GRID_BARS;
 
 type Interaction =
   | { kind: 'move'; clip: PlaylistClip; pointerId: number; originX: number; originY: number }
@@ -355,7 +363,11 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
     return patternNameById.get(clip.patternId);
   };
   const [activeTool, setActiveTool] = useState<'place' | 'cut' | 'delete'>('place');
+  const [snapPreset, setSnapPreset] = useState<PlaylistSnapPreset>(DEFAULT_PLAYLIST_SNAP_PRESET);
   const [clipTypeToAdd, setClipTypeToAdd] = useState<'pattern' | 'automation'>('pattern');
+  const activeGridBars = resolveSnapGridBars(snapPreset, meter);
+  const minClipLength = resolveMinClipLengthBars(activeGridBars);
+  const subBarGridFractions = useMemo(() => resolveSubBarGridFractions(activeGridBars), [activeGridBars]);
   const [automationEditorClipId, setAutomationEditorClipId] = useState<string | null>(null);
   const [isMarkerMenuOpen, setIsMarkerMenuOpen] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -594,7 +606,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
         const usableWidth = Math.max(1, active.clipLengthBars * 96 - 12);
         const rawX = (clientX - active.automationLeft) / usableWidth;
         const rawY = 1 - (clientY - active.automationTop) / 20;
-        const snapSteps = active.clipLengthBars > 0 ? Math.round(active.clipLengthBars / DEFAULT_GRID_BARS) : undefined;
+        const snapSteps = resolveAutomationSnapSteps(active.clipLengthBars, activeGridBars);
         const result = movePlaylistAutomationPoint(clip, active.pointIndex, rawX, rawY, snapSteps);
         active.clip = result.clip;
         active.pointIndex = result.nextIndex;
@@ -608,17 +620,17 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
           clientX,
           clientY,
           { barWidth: BAR_WIDTH, trackHeight: TRACK_HEIGHT },
-          { totalBars, maxTracks: tracks.length, gridBars: DEFAULT_GRID_BARS }
+          { totalBars, maxTracks: tracks.length, gridBars: activeGridBars }
         );
-        const moved = movePlaylistClip(clip, movedCoords.startBar, movedCoords.trackIndex, DEFAULT_GRID_BARS, bounds);
+        const moved = movePlaylistClip(clip, movedCoords.startBar, movedCoords.trackIndex, activeGridBars, bounds);
         onUpdateClips(currentClips.map(item => item.id === clip.id ? moved : item));
       } else if (active.kind === 'resize-left') {
         const requestedStart = clip.startBar + (clientX - active.originX) / BAR_WIDTH;
-        const resized = resizePlaylistClipLeft(clip, requestedStart, DEFAULT_GRID_BARS, MIN_CLIP_LENGTH, bounds, meter);
+        const resized = resizePlaylistClipLeft(clip, requestedStart, activeGridBars, minClipLength, bounds, meter);
         onUpdateClips(currentClips.map(item => item.id === clip.id ? resized : item));
       } else {
         const requestedEnd = clip.startBar + clip.lengthBars + (clientX - active.originX) / BAR_WIDTH;
-        const resized = resizePlaylistClipRight(clip, requestedEnd, DEFAULT_GRID_BARS, MIN_CLIP_LENGTH, bounds);
+        const resized = resizePlaylistClipRight(clip, requestedEnd, activeGridBars, minClipLength, bounds);
         onUpdateClips(currentClips.map(item => item.id === clip.id ? resized : item));
       }
     } catch (error) {
@@ -775,7 +787,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
         `${clip.id}-copy-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         clip.startBar + clip.lengthBars,
         clip.trackIndex,
-        DEFAULT_GRID_BARS,
+        activeGridBars,
         bounds
       );
       onUpdateClips([...clips, duplicate]);
@@ -789,7 +801,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
 
   const splitClip = (clip: PlaylistClip, splitBar: number) => {
     try {
-      const [left, right] = splitPlaylistClip(clip, splitBar, DEFAULT_GRID_BARS, bounds, meter);
+      const [left, right] = splitPlaylistClip(clip, splitBar, activeGridBars, bounds, meter);
       onUpdateClips([...deletePlaylistClip(clips, clip.id), left, right]);
       selectClip(left.id);
       if (automationEditorClipId === clip.id) setAutomationEditorClipId(null);
@@ -799,8 +811,21 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
     }
   };
 
-  const handleGridCellClick = (trackIndex: number, barIndex: number) => {
-    const existingClip = clips.find(c => c.trackIndex === trackIndex && barIndex >= c.startBar && barIndex < c.startBar + c.lengthBars);
+  const handleGridCellClick = (
+    trackIndex: number,
+    barIndex: number,
+    event?: React.MouseEvent<HTMLDivElement>
+  ) => {
+    let rawBar = barIndex;
+    if (event) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (rect.width > 0) {
+        const fraction = Math.max(0, Math.min(1 - 1e-6, (event.clientX - rect.left) / rect.width));
+        rawBar = barIndex + fraction;
+      }
+    }
+
+    const existingClip = clips.find(c => c.trackIndex === trackIndex && rawBar >= c.startBar && rawBar < c.startBar + c.lengthBars);
 
     if (activeTool === 'delete') {
       if (existingClip) deleteClip(existingClip.id);
@@ -808,7 +833,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
     }
 
     if (activeTool === 'cut' && existingClip) {
-      splitClip(existingClip, barIndex);
+      splitClip(existingClip, rawBar);
       return;
     }
 
@@ -825,6 +850,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
     // 32-bar timeline: the historical pattern branch called `createPlaylistPatternClip`
     // without `bounds` (so `assertValidPlaylistClip` skipped its timeline
     // check) and the automation branch never validated at all.
+    const placedStartBar = resolveGridPlacementBar(rawBar, activeGridBars);
     const targetChannel = resolvePlaylistTargetChannel(channels, trackIndex);
     let newClip: PlaylistClip;
 
@@ -833,7 +859,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
       newClip = {
         id: `auto-clip-${Date.now()}`,
         trackIndex,
-        startBar: clampStartBarToTimeline(barIndex, AUTOMATION_CLIP_LENGTH_BARS, bounds),
+        startBar: clampStartBarToTimeline(placedStartBar, AUTOMATION_CLIP_LENGTH_BARS, bounds),
         lengthBars: AUTOMATION_CLIP_LENGTH_BARS,
         type: 'automation',
         color: '#00e5ff',
@@ -866,7 +892,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
       }
       newClip = createFullPatternPlaylistClip(
         trackIndex,
-        clampStartBarToTimeline(barIndex, DEFAULT_PATTERN_CLIP_LENGTH_BARS, bounds),
+        clampStartBarToTimeline(placedStartBar, DEFAULT_PATTERN_CLIP_LENGTH_BARS, bounds),
         selectedPattern,
         tracks[trackIndex],
         DEFAULT_PATTERN_CLIP_LENGTH_BARS,
@@ -983,7 +1009,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [clips, selectedClipId, selectedClip, isMarkerMenuOpen, bounds]);
+  }, [clips, selectedClipId, selectedClip, isMarkerMenuOpen, bounds, activeGridBars]);
 
   return (
     <div id="fl-playlist-arranger" className="flex flex-col h-full bg-[var(--apex-canvas)] select-none text-[var(--apex-text-2)]">
@@ -1098,6 +1124,24 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
               Erase
             </button>
           </div>
+
+          {/* Playlist Snap Grid */}
+          <label className="flex items-center gap-1 bg-[var(--apex-chrome-inset)] border border-[var(--apex-border)] px-1.5 py-0.5 rounded text-[10px] font-semibold text-[var(--apex-text-3)]">
+            <span>Snap</span>
+            <select
+              id="playlist-snap-picker"
+              aria-label="Playlist snap grid"
+              value={snapPreset}
+              onChange={(event) => setSnapPreset(event.target.value as PlaylistSnapPreset)}
+              className="bg-[var(--apex-surface-2)] text-[var(--apex-text)] border border-[var(--apex-border)] rounded-sm px-1 py-0.5 text-[10px] font-semibold"
+            >
+              {PLAYLIST_SNAP_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         {/* Section Markers & Zoom & Add Track */}
@@ -1433,7 +1477,7 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
                             barWidth: BAR_WIDTH,
                             trackHeight: TRACK_HEIGHT,
                           },
-                          { totalBars, gridBars: DEFAULT_GRID_BARS, maxTracks: tracks.length }
+                          { totalBars, gridBars: activeGridBars, maxTracks: tracks.length }
                         );
 
                         const newDroppedClip: PlaylistClip = {
@@ -1469,11 +1513,21 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
                     <div
                       key={barIdx}
                       data-playlist-cell={`${trackIdx}:${barIdx}`}
-                      onClick={() => handleGridCellClick(trackIdx, barIdx)}
-                      className={`w-24 h-full border-r border-[var(--apex-grid-line)] cursor-pointer transition ${
+                      onClick={(event) => handleGridCellClick(trackIdx, barIdx, event)}
+                      className={`relative w-24 h-full border-r border-[var(--apex-grid-line)] cursor-pointer transition ${
                         isPlayheadBar ? 'bg-[var(--apex-state-selected)]' : 'hover:bg-[var(--apex-state-hover)]'
                       }`}
-                    />
+                    >
+                      {subBarGridFractions.map((fraction) => (
+                        <span
+                          key={fraction}
+                          aria-hidden="true"
+                          data-playlist-subgrid-line
+                          style={{ left: `${(fraction * 100).toFixed(4)}%` }}
+                          className="pointer-events-none absolute inset-y-0 w-px bg-[var(--apex-grid-line)] opacity-45"
+                        />
+                      ))}
+                    </div>
                   );
                 })}
 

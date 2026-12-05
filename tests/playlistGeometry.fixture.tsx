@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { PlaylistArranger } from '../src/components/PlaylistArranger';
-import type { PlaylistClip, PlaylistTrack } from '../src/types/daw';
+import type { Pattern, PlaylistClip, PlaylistTrack } from '../src/types/daw';
 import '../src/index.css';
 import '../src/uiAudit.css';
 
@@ -10,6 +10,9 @@ import '../src/uiAudit.css';
 // version of the rendered clip or a coordinate-only resolver test.
 const tracks: PlaylistTrack[] = [{
   id: 1, name: 'Audio 1', color: '#00ff88', volume: 1, pan: 0, mute: false, solo: false
+}];
+const patterns: Pattern[] = [{
+  id: 'fixture-pattern-1', name: 'Pattern 1', color: '#ff6e00', lengthSteps: 16
 }];
 const initialBar = new URLSearchParams(window.location.search).get('start') === '4' ? 4 : 28;
 const initialClips: PlaylistClip[] = [{
@@ -59,7 +62,7 @@ function Fixture() {
         // Phase 54: the timeline length is project-owned, so the fixture supplies
         // it exactly like App does rather than relying on component-local state.
         totalBars={32} onUpdateTotalBars={() => {}}
-        tracks={tracks} clips={clips} patterns={[]} channels={[]} bpm={130}
+        tracks={tracks} clips={clips} patterns={patterns} selectedPatternId={patterns[0].id} channels={[]} bpm={130}
         currentBar={1} isPlaying={false}
         onUpdateTracks={() => {}} onUpdateClips={update} onAddTrack={() => {}}
         onPlaylistInteractionStart={() => { interactionStart.current = clipsRef.current; }}
