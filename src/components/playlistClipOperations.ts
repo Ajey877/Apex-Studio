@@ -4,6 +4,7 @@ import type { Channel, Pattern, PlaylistClip, PlaylistTrack, AutomationPoint } f
 
 export const STEPS_PER_BAR = stepsPerBar(LEGACY_TIME_SIGNATURE);
 export const DEFAULT_GRID_BARS = 0.25;
+export const MIN_UNSNAPPED_CLIP_LENGTH_BARS = 1 / 64;
 
 /**
  * Phase 1F — steps per bar under the resolved project meter. Clip positions
@@ -178,13 +179,21 @@ export function assertValidPlaylistClip(clip: PlaylistClip, bounds: PlaylistBoun
   return clip;
 }
 
-export function snapBarPosition(value: number, gridBars: number = DEFAULT_GRID_BARS): number {
+export function snapBarPosition(value: number, gridBars: number | null = DEFAULT_GRID_BARS): number {
   if (!finite(value)) throw new Error('Timeline position must be finite');
+  if (gridBars === null) {
+    return Math.max(0, Number(value.toFixed(6)));
+  }
   if (!finite(gridBars) || gridBars <= 0) throw new Error('Grid size must be greater than zero');
   return Math.max(0, Number((Math.round(value / gridBars) * gridBars).toFixed(6)));
 }
 
-export function snapClipStart(clip: PlaylistClip, requestedStartBar: number, gridBars = DEFAULT_GRID_BARS, bounds: PlaylistBounds = {}): PlaylistClip {
+export function snapClipStart(
+  clip: PlaylistClip,
+  requestedStartBar: number,
+  gridBars: number | null = DEFAULT_GRID_BARS,
+  bounds: PlaylistBounds = {}
+): PlaylistClip {
   const startBar = snapBarPosition(requestedStartBar, gridBars);
   const maxStart = bounds.totalBars === undefined ? Number.POSITIVE_INFINITY : Math.max(0, bounds.totalBars - clip.lengthBars);
   return assertValidPlaylistClip({ ...cloneClip(clip), startBar: Math.min(startBar, maxStart) }, bounds);
@@ -194,7 +203,7 @@ export function movePlaylistClip(
   clip: PlaylistClip,
   requestedStartBar: number,
   targetTrackIndex = clip.trackIndex,
-  gridBars = DEFAULT_GRID_BARS,
+  gridBars: number | null = DEFAULT_GRID_BARS,
   bounds: PlaylistBounds = {}
 ): PlaylistClip {
   if (!Number.isInteger(targetTrackIndex) || targetTrackIndex < 0) throw new Error('targetTrackIndex must be a non-negative integer');
@@ -205,8 +214,8 @@ export function movePlaylistClip(
 export function resizePlaylistClipLeft(
   clip: PlaylistClip,
   requestedStartBar: number,
-  gridBars = DEFAULT_GRID_BARS,
-  minimumLengthBars = gridBars,
+  gridBars: number | null = DEFAULT_GRID_BARS,
+  minimumLengthBars = gridBars ?? MIN_UNSNAPPED_CLIP_LENGTH_BARS,
   bounds: PlaylistBounds = {},
   meter?: TimeSignature
 ): PlaylistClip {
@@ -227,14 +236,14 @@ export function resizePlaylistClipLeft(
   const maxExtensionLeft = sourceOffset / stepsBar;
   const minSourcePreservingStart = isAutomation ? 0 : Math.max(0, clip.startBar - maxExtensionLeft);
   const nextStart = Math.max(minSourcePreservingStart, Math.min(startBar, maxStart));
-  const nextLength = originalEnd - nextStart;
+  const nextLength = Number((originalEnd - nextStart).toFixed(6));
   const deltaBars = nextStart - clip.startBar;
 
   const resized: PlaylistClip = {
     ...cloneClip(clip),
     startBar: nextStart,
     lengthBars: nextLength,
-    offsetSteps: isAutomation ? 0 : Math.max(0, sourceOffset + deltaBars * stepsBar),
+    offsetSteps: isAutomation ? 0 : Math.max(0, Number((sourceOffset + deltaBars * stepsBar).toFixed(6))),
     fadeInBars: clip.fadeInBars === undefined ? undefined : Math.min(clip.fadeInBars, nextLength / 2),
     fadeOutBars: clip.fadeOutBars === undefined ? undefined : Math.min(clip.fadeOutBars, nextLength / 2)
   };
@@ -245,8 +254,8 @@ export function resizePlaylistClipLeft(
 export function resizePlaylistClipRight(
   clip: PlaylistClip,
   requestedEndBar: number,
-  gridBars = DEFAULT_GRID_BARS,
-  minimumLengthBars = gridBars,
+  gridBars: number | null = DEFAULT_GRID_BARS,
+  minimumLengthBars = gridBars ?? MIN_UNSNAPPED_CLIP_LENGTH_BARS,
   bounds: PlaylistBounds = {}
 ): PlaylistClip {
   if (!finite(minimumLengthBars) || minimumLengthBars <= 0) throw new Error('minimumLengthBars must be greater than zero');
@@ -255,12 +264,13 @@ export function resizePlaylistClipRight(
   if (maxEnd < clip.startBar) throw new Error('Clip start exceeds playlist timeline bounds');
   const minimumEnd = Math.min(maxEnd, clip.startBar + minimumLengthBars);
   const nextEnd = Math.max(minimumEnd, Math.min(endBar, maxEnd));
+  const nextLength = Number((nextEnd - clip.startBar).toFixed(6));
 
   const resized: PlaylistClip = {
     ...cloneClip(clip),
-    lengthBars: nextEnd - clip.startBar,
-    fadeInBars: clip.fadeInBars === undefined ? undefined : Math.min(clip.fadeInBars, (nextEnd - clip.startBar) / 2),
-    fadeOutBars: clip.fadeOutBars === undefined ? undefined : Math.min(clip.fadeOutBars, (nextEnd - clip.startBar) / 2)
+    lengthBars: nextLength,
+    fadeInBars: clip.fadeInBars === undefined ? undefined : Math.min(clip.fadeInBars, nextLength / 2),
+    fadeOutBars: clip.fadeOutBars === undefined ? undefined : Math.min(clip.fadeOutBars, nextLength / 2)
   };
 
   return assertValidPlaylistClip(resized, bounds);
@@ -269,7 +279,7 @@ export function resizePlaylistClipRight(
 export function splitPlaylistClip(
   clip: PlaylistClip,
   requestedSplitBar: number,
-  gridBars = DEFAULT_GRID_BARS,
+  gridBars: number | null = DEFAULT_GRID_BARS,
   bounds: PlaylistBounds = {},
   meter?: TimeSignature
 ): [PlaylistClip, PlaylistClip] {
@@ -277,8 +287,8 @@ export function splitPlaylistClip(
   const clipEnd = clip.startBar + clip.lengthBars;
   if (splitBar <= clip.startBar || splitBar >= clipEnd) throw new Error('Split position must be inside the clip');
 
-  const leftLength = splitBar - clip.startBar;
-  const rightLength = clipEnd - splitBar;
+  const leftLength = Number((splitBar - clip.startBar).toFixed(6));
+  const rightLength = Number((clipEnd - splitBar).toFixed(6));
   const sourceOffset = clip.offsetSteps ?? 0;
   const stamp = Date.now();
 
@@ -314,7 +324,7 @@ export function splitPlaylistClip(
     // Phase 1F: the revealed source offset advances by the project bar size —
     // 12 steps per bar in 3/4, 16 in the legacy 4/4 default. `offsetSteps`
     // itself stays an absolute step quantity.
-    right.offsetSteps = sourceOffset + leftLength * stepsPerBarForMeter(meter);
+    right.offsetSteps = Number((sourceOffset + leftLength * stepsPerBarForMeter(meter)).toFixed(6));
   }
 
   return [assertValidPlaylistClip(left, bounds), assertValidPlaylistClip(right, bounds)];
@@ -338,7 +348,7 @@ export function duplicatePlaylistClip(
   id: string,
   startBar = clip.startBar,
   trackIndex = clip.trackIndex,
-  gridBars = DEFAULT_GRID_BARS,
+  gridBars: number | null = DEFAULT_GRID_BARS,
   bounds: PlaylistBounds = {}
 ): PlaylistClip {
   if (!id) throw new Error('Duplicate clip id is required');

@@ -55,5 +55,8 @@ jobs:
       - name: Real offline audio rendering (browser)
         run: npx playwright test
 
+      - name: Playlist geometry tests (browser)
+        run: npm run test:playlist-geometry
+
       - name: Production build
         run: npm run build
