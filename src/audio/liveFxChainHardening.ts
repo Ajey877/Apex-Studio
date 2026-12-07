@@ -48,9 +48,26 @@ class CompositeEffect implements AudioEffect {
   }
 
   setParameter(name: string, value: number, time: number): void {
+    this.forwardParameter(name, value, time, 'set');
+  }
+
+  scheduleParameterRamp(name: string, value: number, time: number): void {
+    this.forwardParameter(name, value, time, 'ramp');
+  }
+
+  cancelScheduledParameter(name: string, time: number): void {
+    if (this.paramRoutes && Object.prototype.hasOwnProperty.call(this.paramRoutes, name)) {
+      this.paramRoutes[name]!.effect.cancelScheduledParameter(this.paramRoutes[name]!.audioParam, time);
+      return;
+    }
+    throw new Error(`${this.name} exposes fixed live-chain parameters.`);
+  }
+
+  private forwardParameter(name: string, value: number, time: number, mode: 'set' | 'ramp'): void {
     if (this.paramRoutes && Object.prototype.hasOwnProperty.call(this.paramRoutes, name)) {
       const route = this.paramRoutes[name]!;
-      route.effect.setParameter(route.audioParam, value, time);
+      if (mode === 'ramp') route.effect.scheduleParameterRamp(route.audioParam, value, time);
+      else route.effect.setParameter(route.audioParam, value, time);
       return;
     }
     throw new Error(`${this.name} exposes fixed live-chain parameters.`);

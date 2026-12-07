@@ -65,12 +65,59 @@ const LIVE_CLOCK_ORIGIN = 2;
 class FakeParam {
   value: number;
   readonly writes: Array<{ value: number; time: number }> = [];
+  /**
+   * Phase 15: the scheduled envelope. A lane is now a pin plus a ramp (or a
+   * flattened ramp per tensioned segment) rather than one write per step, so the
+   * recorded pass is compared as the *curve the AudioParam produces*, evaluated at
+   * every sampled instant — a stronger check than counting writes.
+   */
+  readonly events: Array<{ kind: 'set' | 'ramp'; value: number; time: number }> = [];
   constructor(value = 0) { this.value = value; }
-  setValueAtTime(value: number, time = 0): void { this.value = value; this.writes.push({ value, time }); }
-  linearRampToValueAtTime(value: number, time = 0): void { this.setValueAtTime(value, time); }
+  setValueAtTime(value: number, time = 0): void {
+    this.value = value;
+    this.writes.push({ value, time });
+    this.events.push({ kind: 'set', value, time });
+  }
+  linearRampToValueAtTime(value: number, time = 0): void {
+    this.value = value;
+    this.writes.push({ value, time });
+    this.events.push({ kind: 'ramp', value, time });
+  }
   setTargetAtTime(value: number, time = 0): void { this.setValueAtTime(value, time); }
-  exponentialRampToValueAtTime(value: number, time = 0): void { this.setValueAtTime(value, time); }
-  cancelScheduledValues(): void {}
+  exponentialRampToValueAtTime(value: number, time = 0): void {
+    this.value = value;
+    this.writes.push({ value, time });
+    this.events.push({ kind: 'ramp', value, time });
+  }
+  cancelScheduledValues(time = 0): void {
+    for (let index = this.events.length - 1; index >= 0; index -= 1) {
+      if (this.events[index]!.time >= time) this.events.splice(index, 1);
+    }
+  }
+  /** The value this param produces at `time` (pins hold, ramps interpolate). */
+  valueAt(time: number): number {
+    const sorted = [...this.events].sort((left, right) => left.time - right.time);
+    let held = 0;
+    let priorTime = 0;
+    for (const event of sorted) {
+      if (event.kind === 'set') {
+        if (event.time > time + 1e-12) break;
+        held = event.value;
+        priorTime = event.time;
+        continue;
+      }
+      if (event.time <= time + 1e-12) {
+        held = event.value;
+        priorTime = event.time;
+        continue;
+      }
+      const span = event.time - priorTime;
+      const progress = span > 0 ? Math.min(1, Math.max(0, (time - priorTime) / span)) : 1;
+      held += (event.value - held) * progress;
+      break;
+    }
+    return held;
+  }
 }
 
 class FakeNode {
@@ -272,6 +319,9 @@ const SAVED_KEYS = [
   'offlineRenderLeaseHeld', 'offlineRenderOperationDepth', 'transport', 'sampleBuffers',
   'projectOwnedSampleBufferIds', 'sessionSampleBufferIds', 'masteringProcessor', '__fxSlotEffectMaps',
   'masteringState', 'nativePreparing', 'sequencerDispatchDepth', 'midiOutputScheduler',
+  // Phase 15: the automation scheduler binds this test's fake AudioParams, so it is
+  // reset per take rather than carried across tests.
+  'automationScheduler', 'scheduledAutomationBindingKeys',
 ];
 
 let savedInternals: EngineInternals = {};
@@ -319,6 +369,8 @@ const installLiveTake = (channels: Channel[], tracks: MixerTrack[], clips: Playl
   engine.activeMixerTracks = structuredClone(tracks);
   engine.playbackProjectMixerTracks = structuredClone(tracks);
   engine.__fxSlotEffectMaps = new Map();
+  engine.automationScheduler = new (engine.automationScheduler.constructor)();
+  engine.scheduledAutomationBindingKeys = new Set();
   for (const track of engine.activeMixerTracks as MixerTrack[]) engine.rebuildTrackFxChain(track);
   return liveCtx;
 };
@@ -330,8 +382,11 @@ const playLive = (bars: number): void => {
     for (let step = 0; step < stepsPerBar; step += 1) {
       engine.currentBar = bar;
       engine.currentStep = step;
-      const audioTime = ((bar - 1) * stepsPerBar + step) * STEP_SECONDS + LIVE_CLOCK_ORIGIN;
-      engine.triggerCurrentStep(audioTime);
+      const absoluteStep = (bar - 1) * stepsPerBar + step;
+      const audioTime = absoluteStep * STEP_SECONDS + LIVE_CLOCK_ORIGIN;
+      // Phase 15: the absolute musical step is what anchors the AudioParam
+      // timeline, so the transport frame is supplied exactly as `onStep` does.
+      engine.triggerCurrentStep(audioTime, absoluteStep);
     }
   }
 };
@@ -469,9 +524,18 @@ describe('Phase 12 parity A: a recorded mixer_vol pass plays the same curve live
     const liveMixerChannel = engine.getOrCreateMixerChannel(1);
     const liveGain = liveMixerChannel.output.gain as FakeParam;
     liveGain.writes.length = 0;
+    liveGain.events.length = 0;
     playLive(2);
+    // Phase 15: the lane is scheduled as AudioParam automation, so the live curve
+    // is the envelope sampled across the pass, not a count of per-step writes.
+    const liveSamples = Array.from({ length: 32 }, (_, step) => liveGain.valueAt(step * STEP_SECONDS + 2));
+    assert.ok(
+      liveSamples.some(value => Number.isFinite(value)),
+      'the live take must automate the fader',
+    );
+    const liveSpan = Math.max(...liveSamples) - Math.min(...liveSamples);
+    assert.ok(liveSpan > 0.1, `the live fader must sweep, got a span of ${liveSpan}`);
     const liveWrites = scheduledByTime(liveGain);
-    assert.ok(liveWrites.length >= 8, `the live take must automate the fader, got ${liveWrites.length} writes`);
 
     // 3. OFFLINE: export the same document and capture the export graph's fader.
     const { buffer: offlineBuffer, captured } = await renderOffline(recorded, 2, { trackId: 1 });
@@ -538,9 +602,15 @@ describe('Phase 12 parity A: a recorded mixer_vol pass plays the same curve live
       installLiveTake(state.channels, state.mixerTracks, state.playlistClips);
       const gain = engine.getOrCreateMixerChannel(1).output.gain as FakeParam;
       gain.writes.length = 0;
+      gain.events.length = 0;
       playLive(2);
-      const byTime = new Map(scheduledByTime(gain).map(entry => [Math.round(entry.time * 1000), entry.value]));
-      return sampleTimes.map(time => byTime.get(Math.round((time + 2) * 1000)) ?? NaN);
+      // Sample the scheduled envelope at every transport step. Phase 15 writes the
+      // lane as automation, so the curve — not one write per step — is what must
+      // match the recorded performance.
+      return sampleTimes.map(time => {
+        const value = gain.valueAt(time + 2);
+        return gain.events.length > 0 ? value : NaN;
+      });
     };
 
     const first = await curveFrom(recorded);
