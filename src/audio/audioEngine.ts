@@ -6,6 +6,7 @@ import { DEFAULT_SEVEN_EIGHT_GROUPING, isSevenEightGrouping, resolveMeterPulseLa
 import { captureBarNumbers, planCountInCapturePosition, resolveCountInBars, type CountInBars } from '../music/countIn';
 import { CountInCancelledError, CountInScheduler, type CountInClickHandle, type CountInResult } from './countInScheduler';
 import { DEFAULT_PUNCH_RECORDING, planPunchCapture, resolvePunchRecording, type PunchCapturePlan, type PunchRecordingSettings } from '../music/punchRecording';
+import { normalizePlaylistLoopForPersistence, resolveSongLoopStepRange, type PlaylistLoopSettings, type SongLoopStepRange } from '../music/playlistLoop';
 import { PunchCancelledError, PunchCaptureWindow, type PunchWindowResult } from './punchCaptureWindow';
 import { scheduleMetronomeClick } from './metronomeClick';
 import { arpStepSeconds, resolveArpNoteDurationSteps, resolveArpRateSteps } from './noteGate';
@@ -32,7 +33,8 @@ import {
   GrossBeatState,
   MasteringSuiteState,
   SidechainSettings,
-  ChannelFreeze
+  ChannelFreeze,
+  ProjectMetadata
 } from '../types/daw';
 import { AudioClockTransport, TransportState } from './transport';
 import { findPatternForClip, isFullPatternPlaylistClip, resolvePlaylistClipChannels, resolveClipChannelContent, withPatternChannelContent } from '../state/patternContent';
@@ -1530,6 +1532,7 @@ class AudioEngine {
     this.transport = new AudioClockTransport(ctx);
     this.transport.setBpm(this.bpm);
     this.transport.setTimeSignature(this.meter);
+    this.syncTransportSongLoop();
 
     if (options.awaitWorklets) {
       return limiterPromise;
@@ -1715,6 +1718,7 @@ class AudioEngine {
 
         if (preservedTransportState && this.transport) {
           this.transport.setMode(preservedTransportState.mode);
+          this.syncTransportSongLoop();
           if (preservedTransportState.positionSeconds > 0) {
             this.transport.seek(preservedTransportState.positionSeconds);
           }
@@ -5360,17 +5364,37 @@ class AudioEngine {
     playing: boolean;
     positionSeconds: number;
     positionSteps: number;
+    timelineSteps: number;
+    unwrappedSteps: number;
+    elapsedAudioSeconds: number;
+    timelineSeconds: number;
     step: number;
     bar: number;
   } {
     const bpm = Number.isFinite(this.bpm) && this.bpm > 0 ? this.bpm : 120;
     const state = this.transport?.getState();
     const positionSeconds = state ? Math.max(0, state.positionSeconds) : 0;
+    const timelineSteps = state && typeof state.timelineSteps === 'number'
+      ? Math.max(0, state.timelineSteps)
+      : secondsToBeats(positionSeconds, bpm) * SIXTEENTH_STEPS_PER_BEAT;
+    const timelineSeconds = state && typeof state.timelineSeconds === 'number'
+      ? Math.max(0, state.timelineSeconds)
+      : positionSeconds;
+    const unwrappedSteps = state && typeof state.unwrappedSteps === 'number'
+      ? Math.max(0, state.unwrappedSteps)
+      : timelineSteps;
+    const elapsedAudioSeconds = state && typeof state.elapsedAudioSeconds === 'number'
+      ? Math.max(0, state.elapsedAudioSeconds)
+      : 0;
     return {
       bpm,
       playing: state?.playing ?? false,
       positionSeconds,
-      positionSteps: secondsToBeats(positionSeconds, bpm) * SIXTEENTH_STEPS_PER_BEAT,
+      positionSteps: timelineSteps,
+      timelineSteps,
+      unwrappedSteps,
+      elapsedAudioSeconds,
+      timelineSeconds,
       step: state?.step ?? 0,
       bar: state?.bar ?? 1,
     };
@@ -7064,6 +7088,7 @@ class AudioEngine {
     if (this.transport) {
       this.transport.setTimeSignature(resolved);
     }
+    this.syncTransportSongLoop();
     // Phase 1L: punch positions are bar-anchored, so a meter change moves the
     // moment the user chose. A punch take planned under the old meter would
     // capture the wrong bars, so it is aborted (and the UI says so) rather than
@@ -7091,6 +7116,31 @@ class AudioEngine {
   /** Runtime bar duration in seconds under the resolved meter at `bpm`. */
   private secondsPerBarAt(bpm: number): number {
     return beatsToSeconds(beatsPerBar(this.meter), bpm);
+  }
+
+  /**
+   * Phase 16B Stage 1 — Song-mode playlist cycle/loop range stored in 0-based
+   * float bars (`ProjectMetadata.playlistLoop`), quantized onto integer
+   * transport steps under the active meter (`[startStep, endStep)`).
+   */
+  private playlistLoop: PlaylistLoopSettings | undefined = undefined;
+
+  public setPlaylistLoop(settings: ProjectMetadata['playlistLoop'] | undefined): void {
+    if (this.shouldBlockLiveMutation()) return;
+    this.playlistLoop = normalizePlaylistLoopForPersistence(settings);
+    this.syncTransportSongLoop();
+  }
+
+  public getPlaylistLoop(): PlaylistLoopSettings | undefined {
+    return this.playlistLoop;
+  }
+
+  private resolveSongLoopStepRange(): SongLoopStepRange | null {
+    return resolveSongLoopStepRange(this.playlistLoop, this.meter);
+  }
+
+  private syncTransportSongLoop(): void {
+    this.transport?.setSongLoop?.(this.resolveSongLoopStepRange());
   }
 
   /**
@@ -8257,11 +8307,16 @@ class AudioEngine {
       resolvedPatternLoopSteps ?? null,
     );
     // Song Mode owns its real end from the active clip schedule; Pattern Mode
-    // loops its declared length forever (Phase 9D).
+    // loops its declared length forever (Phase 9D). When an active Song loop
+    // is configured, transport loop boundaries govern cycle wraps instead of
+    // wrapping the playhead to 0 on play-start.
+    const songLoopRange = mode === 'song' ? this.resolveSongLoopStepRange() : null;
+    this.transport.setSongLoop?.(songLoopRange);
     const songEndSteps = mode === 'song' ? this.resolveSongEndSteps() : null;
     this.transport.setSongEndSteps(songEndSteps ?? undefined);
-    // Starting at or beyond the arrangement's real end restarts from the top.
-    if (songEndSteps !== null) {
+    // Starting at or beyond the arrangement's real end restarts from the top
+    // when no active Song loop captures playback.
+    if (songEndSteps !== null && songLoopRange === null) {
       const stepDurationSeconds = beatsToSeconds(stepsToBeats(1), this.bpm);
       if (this.transport.getState().positionSeconds >= songEndSteps * stepDurationSeconds - 1e-9) {
         this.transport.seek(0);
@@ -8412,8 +8467,9 @@ class AudioEngine {
     this.syncEnginePositionFromTransport();
 
     if (this.isPlaying) {
-      this.retriggerAudioClipsAtPosition(boundedPosition);
-      this.rebaseAutomationAtPosition(boundedPosition);
+      const effectiveSeekPosition = transport.getState().timelineSeconds;
+      this.retriggerAudioClipsAtPosition(effectiveSeekPosition);
+      this.rebaseAutomationAtPosition(effectiveSeekPosition);
     }
     const state = transport.getState();
     this.transportStateCallback?.(state);
@@ -8513,14 +8569,16 @@ class AudioEngine {
     return endSteps > 0 ? endSteps : null;
   }
 
-  /** Song Mode seeks never land past the arrangement's real end. */
+  /** Song Mode seeks never land past the arrangement's real end (or active Song loop end). */
   private boundSeekPosition(positionSeconds: number): number {
     const next = Math.max(0, Number.isFinite(positionSeconds) ? positionSeconds : 0);
     if (this.activePlayMode !== 'song') return next;
     const endSteps = this.resolveSongEndSteps();
     if (endSteps === null) return next;
+    const songLoop = this.resolveSongLoopStepRange();
+    const maxSteps = Math.max(endSteps, songLoop?.endStep ?? 0);
     const stepDurationSeconds = beatsToSeconds(stepsToBeats(1), this.bpm);
-    return Math.min(next, endSteps * stepDurationSeconds);
+    return Math.min(next, maxSteps * stepDurationSeconds);
   }
 
   /**

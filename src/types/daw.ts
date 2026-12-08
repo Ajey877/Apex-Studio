@@ -896,6 +896,18 @@ export interface ProjectMetadata {
     outBar: number;
     outBeat: number;
   };
+  /**
+   * Phase 16B Stage 1: Song-mode playlist cycle/loop region in 0-based float
+   * bars (matching `PlaylistClip.startBar`/`lengthBars`). Optional and
+   * additive — projects saved before Phase 16B omit it (loop disabled).
+   * Runtime step scheduling quantizes `[startBar, endBar)` to integer
+   * transport steps under the resolved meter (`[loopStart, loopEnd)`).
+   */
+  playlistLoop?: {
+    enabled: boolean;
+    startBar: number;
+    endBar: number;
+  };
   swing: number; // 0 - 1.0
   masterVolume: number;
   masterPitch: number;

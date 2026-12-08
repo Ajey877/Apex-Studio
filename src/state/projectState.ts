@@ -12,6 +12,7 @@ import { normalizeSidechainSettings } from '../audio/sidechainCompression';
 import { normalizeChannelMidiOutputRouting } from '../audio/midiOutputScheduler';
 import { normalizeAutomationModes } from '../audio/automationRecording';
 import { MixerRoutingGraph } from '../audio/mixerRouting';
+import { normalizePlaylistLoopForPersistence } from '../music/playlistLoop';
 
 /**
  * Phase 79: default Gross Beat gate state used when the persisted project has
@@ -564,13 +565,25 @@ export const normalizeProjectState = (input: unknown): ProjectState => {
       .map(channel => channel.customSample)
       .filter((sample): sample is NonNullable<typeof sample> => Boolean(sample?.id)));
 
+  const resolvedTotalBars = normalizeTimelineBars(candidate.totalBars);
+  const rawMeta = (candidate.meta as Partial<ProjectState['meta']> | undefined) ?? {};
+  const normalizedMetaBase: ProjectState['meta'] = {
+    ...defaults.meta,
+    ...rawMeta,
+  };
+  if ('playlistLoop' in rawMeta) {
+    const normalizedPlaylistLoop = normalizePlaylistLoopForPersistence(rawMeta.playlistLoop, resolvedTotalBars);
+    if (normalizedPlaylistLoop) {
+      normalizedMetaBase.playlistLoop = normalizedPlaylistLoop;
+    } else {
+      delete normalizedMetaBase.playlistLoop;
+    }
+  }
+
   const normalized: ProjectState = {
     ...defaults,
     ...candidate,
-    meta: {
-      ...defaults.meta,
-      ...(candidate.meta as Partial<ProjectState['meta']> | undefined)
-    },
+    meta: normalizedMetaBase,
     patterns: Array.isArray(candidate.patterns) ? clone(candidate.patterns) : defaults.patterns,
     sampleLibrary: normalizedSampleLibrary,
     // Phase 79 backward-compat: strip obsolete `unisonSpread` from every
@@ -617,7 +630,7 @@ export const normalizeProjectState = (input: unknown): ProjectState => {
     // Phase 54: an absent or malformed length resolves to the default here and
     // the arrangement is revalidated against it before the document is handed
     // back (see the `revalidateProjectTimeline` wrap on the return value).
-    totalBars: normalizeTimelineBars(candidate.totalBars),
+    totalBars: resolvedTotalBars,
     macroKnobs: Array.isArray(candidate.macroKnobs) ? clone(candidate.macroKnobs) : [],
     grossBeatState: isGrossBeatState(candidate.grossBeatState)
       ? { ...clone(candidate.grossBeatState) as GrossBeatState, mix: clamp01((candidate.grossBeatState as GrossBeatState).mix) }

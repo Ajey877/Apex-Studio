@@ -32,6 +32,8 @@ export interface LiveEngineResynchronizationPort {
   setCountInBars?(bars: number | undefined): void;
   /** Phase 1L: punch-in/punch-out window (optional for narrow test ports). */
   setPunchRecording?(settings: unknown): void;
+  /** Phase 16B Stage 1: Song-mode playlist loop window (optional for narrow test ports). */
+  setPlaylistLoop?(settings: unknown): void;
   setSwing(swing: number): void;
   setMetronome(enabled: boolean): void;
   setGrossBeatState(state: GrossBeatState): void;
@@ -76,6 +78,9 @@ export function resynchronizeLiveEngineFromProjectState(
   // Phase 1L: the punch window is the same kind of recording preference, so it
   // republishes on the same paths (load, undo/redo, post-offline resync).
   engine.setPunchRecording?.(state.meta.punchRecording);
+  // Phase 16B Stage 1: Song-mode playlist cycle/loop range republishes to the
+  // engine transport on load, undo/redo and post-offline resync.
+  engine.setPlaylistLoop?.(state.meta.playlistLoop);
   engine.setSwing(state.meta.swing);
   engine.setMetronome(options.metronome);
   // Phase 79: Gross Beat state is project-owned. Any path that republishes

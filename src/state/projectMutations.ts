@@ -18,6 +18,7 @@ import { isRuntimeSupportedMeter, resolveProjectTimeSignature } from '../music/m
 import { formatTimeSignature, isSameTimeSignature, isSevenEightGrouping, resolveSevenEightGrouping } from '../music/meterPulse';
 import { isCountInBars, type CountInBars } from '../music/countIn';
 import { isPunchRecordingSettings, isSamePunchRecording, resolvePunchRecording, validatePunchRecording, type PunchRecordingSettings } from '../music/punchRecording';
+import { isPlaylistLoopSettings, isSamePlaylistLoop, resolvePlaylistLoop, validatePlaylistLoop, type PlaylistLoopSettings } from '../music/playlistLoop';
 import { getProjectTimelineBars } from './playlistTimeline';
 import { addEmptyPatternToProjectState } from './patternContent';
 import { isSupersededGeneratedSeedZone } from '../audio/sampleZones';
@@ -256,7 +257,23 @@ const assertSupportedMeterUpdates = (updates: Partial<ProjectMetadata>): void =>
       'Unsupported punch recording range: it needs an enabled flag and 1-based punch-in and punch-out bar/beat positions.'
     );
   }
+  if ('playlistLoop' in updates && updates.playlistLoop !== undefined && !isPlaylistLoopSettings(updates.playlistLoop)) {
+    throw new InvalidPlaylistLoopError(
+      'Unsupported playlist loop range: it needs an enabled flag and 0-based finite bars with endBar > startBar.'
+    );
+  }
 };
+
+/**
+ * Phase 16B Stage 1: thrown when a mutation tries to store an invalid
+ * Song-mode playlist loop range.
+ */
+export class InvalidPlaylistLoopError extends RangeError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidPlaylistLoopError';
+  }
+}
 
 /**
  * Phase 1K: thrown when an edit tries to store a recording setting the
@@ -386,6 +403,43 @@ export const setPunchRecordingInProjectState = (
       inBeat: next.inBeat,
       outBar: next.outBar,
       outBeat: next.outBeat,
+    },
+  });
+};
+
+/**
+ * Phase 16B Stage 1 — set the Song-mode playlist cycle/loop range in 0-based
+ * float bars (`ProjectMetadata.playlistLoop`).
+ *
+ * Pure transport/metadata state: never mutates clips, notes, patterns or
+ * timeline length. Rejects malformed shapes, endBar <= startBar, ranges past
+ * the timeline end, and sub-step ranges under the resolved meter. Returns the
+ * SAME state object when nothing actually changed (no history entry).
+ */
+export const setPlaylistLoopInProjectState = (
+  state: ProjectState,
+  settings: unknown,
+): ProjectState => {
+  if (!isPlaylistLoopSettings(settings)) {
+    assertSupportedMeterUpdates({ playlistLoop: settings as ProjectMetadata['playlistLoop'] });
+  }
+  const next = settings as PlaylistLoopSettings;
+  const validation = validatePlaylistLoop(next, {
+    meter: resolveProjectTimeSignature(state.meta),
+    totalBars: getProjectTimelineBars(state),
+  });
+  if (!validation.valid) {
+    throw new InvalidPlaylistLoopError(validation.issues.join(' '));
+  }
+  const current = resolvePlaylistLoop(state.meta);
+  const stored = state.meta.playlistLoop;
+  if (isPlaylistLoopSettings(stored) && isSamePlaylistLoop(stored, next)) return state;
+  if (stored === undefined && !next.enabled && isSamePlaylistLoop(current, next)) return state;
+  return updateProjectMetadataInProjectState(state, {
+    playlistLoop: {
+      enabled: next.enabled,
+      startBar: next.startBar,
+      endBar: next.endBar,
     },
   });
 };
@@ -536,7 +590,7 @@ export const getFxUpdateLabel = (updates: Partial<FxSlot>): string => {
 };
 
 export const isContinuousMetaUpdate = (updates: Partial<ProjectMetadata>): boolean => {
-  if ('name' in updates || 'timeSignature' in updates || 'sevenEightGrouping' in updates || 'countInBars' in updates || 'punchRecording' in updates) {
+  if ('name' in updates || 'timeSignature' in updates || 'sevenEightGrouping' in updates || 'countInBars' in updates || 'punchRecording' in updates || 'playlistLoop' in updates) {
     return false;
   }
   return 'swing' in updates || 'bpm' in updates;
@@ -551,6 +605,9 @@ export const getMetaUpdateLabel = (updates: Partial<ProjectMetadata>): string =>
   if ('countInBars' in updates) return 'Change recording count-in';
   if ('punchRecording' in updates) {
     return updates.punchRecording?.enabled ? 'Change punch recording range' : 'Turn off punch recording';
+  }
+  if ('playlistLoop' in updates) {
+    return updates.playlistLoop?.enabled ? 'Change playlist loop range' : 'Turn off playlist loop';
   }
   return 'Update project settings';
 };

@@ -1,5 +1,41 @@
-import { beatsPerBar, beatsToSeconds, stepsPerBar, LEGACY_TIME_SIGNATURE, resolveProjectTimeSignature, SIXTEENTH_STEPS_PER_BEAT, type TimeSignature } from '../music/musicalTime';
+import {
+  beatsPerBar,
+  beatsToSeconds,
+  stepsPerBar,
+  LEGACY_TIME_SIGNATURE,
+  resolveProjectTimeSignature,
+  SIXTEENTH_STEPS_PER_BEAT,
+  type TimeSignature,
+} from '../music/musicalTime';
+
 export type TransportMode = 'pat' | 'song';
+
+/** Half-open Song-mode loop interval `[startStep, endStep)` in integer sixteenth steps. */
+export interface SongLoopRange {
+  readonly startStep: number;
+  readonly endStep: number;
+}
+
+/**
+ * Piecewise tempo / loop-wrap segment anchored at an `AudioContext` timestamp.
+ *
+ * Each segment models linear musical progression at a constant BPM from
+ * `audioStartSeconds` until the next segment's `audioStartSeconds` (either a
+ * committed loop wrap boundary or a tempo/loop-setting change). Evaluating
+ * `AudioContext.currentTime` across `segments` keeps:
+ *   - `timelineSteps` wrapped/positioned accurately on the arrangement timeline,
+ *   - `unwrappedSteps` monotonically non-decreasing across tempo changes & wraps,
+ *   - `elapsedAudioSeconds` monotonically non-decreasing during active playback.
+ */
+export interface ClockSegment {
+  readonly audioStartSeconds: number;
+  readonly bpm: number;
+  readonly stepDurationSeconds: number;
+  readonly timelineStartStep: number;
+  readonly unwrappedStartStep: number;
+  readonly elapsedStartSeconds: number;
+  readonly songLoop: SongLoopRange | null;
+}
 
 export interface TransportState {
   bpm: number;
@@ -7,7 +43,22 @@ export interface TransportState {
   stepsPerBeat: number;
   mode: TransportMode;
   playing: boolean;
+  /**
+   * Documented tempo-grid compatibility alias for `timelineSeconds`
+   * (`timelineSteps * stepDurationSeconds(bpm)`). Existing callers convert
+   * this field with the current BPM (clips, automation, MIDI recording, seek)
+   * and expect it to rescale when BPM changes so musical position stays intact.
+   * For monotonic active audio playback duration, read `elapsedAudioSeconds`.
+   */
   positionSeconds: number;
+  /** Continuous musical position on the song/pattern timeline in sixteenth steps. */
+  timelineSteps: number;
+  /** Monotonically non-decreasing musical steps across wraps, tempo changes and resumes. */
+  unwrappedSteps: number;
+  /** Monotonically non-decreasing active audio playback seconds (paused time excluded). */
+  elapsedAudioSeconds: number;
+  /** Continuous `timelineSteps` mapped onto the current BPM's seconds grid. */
+  timelineSeconds: number;
   step: number;
   bar: number;
 }
@@ -34,6 +85,27 @@ export interface TransportCallbacks {
  */
 export const START_LEAD_SECONDS = 0.03;
 
+const STEP_EPSILON = 1e-9;
+const TIME_EPSILON = 1e-12;
+
+function normalizeSongLoopRange(range?: SongLoopRange | null): SongLoopRange | null {
+  if (!range || typeof range !== 'object') return null;
+  const startRaw = Number(range.startStep);
+  const endRaw = Number(range.endStep);
+  if (!Number.isFinite(startRaw) || !Number.isFinite(endRaw)) return null;
+  const startStep = Math.round(startRaw);
+  const endStep = Math.round(endRaw);
+  if (!Number.isSafeInteger(startStep) || !Number.isSafeInteger(endStep)) return null;
+  if (startStep < 0 || endStep <= startStep) return null;
+  return Object.freeze({ startStep, endStep });
+}
+
+function isSameSongLoopRange(left: SongLoopRange | null, right: SongLoopRange | null): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.startStep === right.startStep && left.endStep === right.endStep;
+}
+
 /** Audio-clock transport: musical position follows AudioContext time. */
 export class AudioClockTransport {
   private readonly context: AudioContext;
@@ -43,9 +115,25 @@ export class AudioClockTransport {
   private readonly startLeadSeconds: number;
   private timerId: number | null = null;
   private nextEventTime = 0;
-  /** Absolute musical step assigned to the next scheduled event. */
-  private nextAbsoluteStep = 0;
-  private clockOrigin = 0;
+  /** Timeline step index (integer) assigned to `nextEventTime`. */
+  private nextTimelineStep = 0;
+  /** Monotonic unwrapped step index (integer) assigned to `nextEventTime`. */
+  private nextUnwrappedStep = 0;
+  /** Audio time of the latest committed `onStep` event in the current segment chain. */
+  private lastCommittedEventTime = 0;
+  /** Highest `absoluteStep` passed to `onStep` in the current playback take. */
+  private lastCommittedUnwrappedStep = 0;
+  private hasCommittedInSession = false;
+  /** True once `start()` ran and until `stop(true)` clears the take session. */
+  private inTakeSession = false;
+  /** Anchor timestamp and step offset within the active scheduling grid. */
+  private segmentEventAnchorTime = 0;
+  private segmentStepOffset = 0;
+  private firstStepPending = false;
+  private firstStepRemainingFraction = 1;
+  private preStartTimelineLagActive = false;
+  private segments: ClockSegment[] = [];
+
   private state: TransportState = {
     bpm: 120,
     beatsPerBar: beatsPerBar(LEGACY_TIME_SIGNATURE),
@@ -53,6 +141,10 @@ export class AudioClockTransport {
     mode: 'pat',
     playing: false,
     positionSeconds: 0,
+    timelineSteps: 0,
+    unwrappedSteps: 0,
+    elapsedAudioSeconds: 0,
+    timelineSeconds: 0,
     step: 0,
     bar: 1,
   };
@@ -60,6 +152,8 @@ export class AudioClockTransport {
   private patternLoopSteps: number | null = null;
   /** First absolute step index at which Song Mode stops; null loops forever. */
   private songEndSteps: number | null = null;
+  /** Active Song-mode loop interval `[startStep, endStep)` when configured. */
+  private songLoop: SongLoopRange | null = null;
   /**
    * Phase 1F/1I — the resolved project meter. It determines the bar grid the
    * step counter is mapped onto (bar numbers and quarter-note beat count); the
@@ -81,39 +175,75 @@ export class AudioClockTransport {
 
   setCallbacks(callbacks: TransportCallbacks): void { this.callbacks = callbacks; }
 
+  /** Read-only snapshot of the current piecewise `ClockSegment[]` chain. */
+  getClockSegments(): readonly ClockSegment[] {
+    return this.segments.slice();
+  }
+
   /**
-   * Phase 1J correction: a tempo change preserves the MUSICAL position (the
-   * continuous step/beat count), not the elapsed seconds. Previously the
-   * seconds were kept and re-divided by the new step length, so a 120 → 60 BPM
-   * change at step 12 jumped back to step 6 and steps 6–11 were scheduled a
-   * second time (duplicate notes and metronome clicks); speeding up skipped
-   * steps instead. Now the clock origin is re-anchored so the step already
-   * reached stays reached, and the next unscheduled step keeps its index and is
-   * placed on the new tempo's grid. Steps already handed out inside the
-   * look-ahead window keep their old-tempo times; the new tempo applies from the
-   * first step not yet scheduled, never earlier than the last scheduled one.
+   * Phase 1J + Phase 16B Stage 1:
+   * Preserves musical timeline position (`timelineSteps`) across BPM changes
+   * while recording a new piecewise `ClockSegment` so `unwrappedSteps` and
+   * `elapsedAudioSeconds` never jump backwards. Events already committed inside
+   * the look-ahead window keep their scheduled times and old-tempo segment
+   * boundary; the new tempo takes over at `boundaryTime = max(now,
+   * lastCommittedEventTime)` without skipping or duplicating steps.
    */
   setBpm(bpm: number): void {
     if (!Number.isFinite(bpm) || bpm <= 0) return;
     this.updatePositionFromClock();
     const previousStepSeconds = this.stepDurationSeconds;
-    const positionSteps = this.state.positionSeconds / previousStepSeconds;
-    const lastScheduledTime = this.nextEventTime - previousStepSeconds;
-    this.state.bpm = Math.min(999, Math.max(20, bpm));
+    const previousNextEventTime = this.nextEventTime;
+    const nextBpm = Math.min(999, Math.max(20, bpm));
+    this.state.bpm = nextBpm;
     const nextStepSeconds = this.stepDurationSeconds;
-    this.state.positionSeconds = positionSteps * nextStepSeconds;
+
     if (this.state.playing) {
-      this.clockOrigin = this.context.currentTime - this.state.positionSeconds;
-      // Already-scheduled look-ahead events keep their original audio times.
-      // Continue the unscheduled musical grid one new-tempo step after the
-      // last committed event, rather than preserving the old time-derived
-      // offset (which can shift the next event and its step index).
-      this.nextEventTime = Math.max(
-        lastScheduledTime + nextStepSeconds,
-        this.context.currentTime + 1e-6,
-      );
+      const now = this.context.currentTime;
+      const hasCommittedFutureEvent = this.lastCommittedEventTime > now + TIME_EPSILON;
+      const firstStepNotDispatched = this.firstStepPending && previousNextEventTime > now + TIME_EPSILON;
+      const boundaryTime = hasCommittedFutureEvent
+        ? this.lastCommittedEventTime
+        : firstStepNotDispatched
+          ? previousNextEventTime
+          : now;
+      const atBoundary = this.evaluateClockAt(boundaryTime);
+      this.replaceSegmentsFromBoundary(boundaryTime, {
+        audioStartSeconds: boundaryTime,
+        bpm: this.state.bpm,
+        stepDurationSeconds: nextStepSeconds,
+        timelineStartStep: atBoundary.timelineSteps,
+        unwrappedStartStep: atBoundary.unwrappedSteps,
+        elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
+        songLoop: this.resolveActiveSongLoop(),
+      });
+
+      if (firstStepNotDispatched) {
+        // Keep the pending pre-dispatch step at `previousNextEventTime`;
+        // the new tempo drives all intervals following that first step.
+        this.nextEventTime = previousNextEventTime;
+      } else if (hasCommittedFutureEvent) {
+        this.firstStepPending = false;
+        this.nextEventTime = boundaryTime + nextStepSeconds;
+        this.segmentEventAnchorTime = this.nextEventTime;
+        this.segmentStepOffset = 0;
+      } else if (now < previousNextEventTime - TIME_EPSILON) {
+        this.firstStepPending = false;
+        const remainingSteps = (previousNextEventTime - now) / previousStepSeconds;
+        this.nextEventTime = now + remainingSteps * nextStepSeconds;
+        this.segmentEventAnchorTime = this.nextEventTime;
+        this.segmentStepOffset = 0;
+      } else {
+        this.firstStepPending = false;
+        this.nextEventTime = Math.max(this.lastCommittedEventTime + nextStepSeconds, now + 1e-6);
+        this.segmentEventAnchorTime = this.nextEventTime;
+        this.segmentStepOffset = 0;
+      }
+
+      this.updatePositionFromClock();
+    } else {
+      this.applyTimelinePositionFields(this.state.timelineSteps);
     }
-    this.updateMusicalPosition(this.state.positionSeconds);
     this.emitState();
   }
 
@@ -129,11 +259,82 @@ export class AudioClockTransport {
     this.updatePositionFromClock();
     this.meter = resolved;
     this.state.beatsPerBar = beatsPerBar(resolved);
-    this.updateMusicalPosition(this.state.positionSeconds);
+    this.updateMusicalPositionFromSteps(this.state.timelineSteps);
     this.emitState();
   }
 
-  setMode(mode: TransportMode): void { this.state.mode = mode; this.emitState(); }
+  setMode(mode: TransportMode): void {
+    if (this.state.mode === mode) {
+      this.emitState();
+      return;
+    }
+    if (this.state.playing) {
+      this.updatePositionFromClock();
+      this.state.mode = mode;
+      const now = this.context.currentTime;
+      const boundaryTime = Math.max(
+        now,
+        this.lastCommittedEventTime,
+        this.firstStepPending ? this.nextEventTime : -Infinity,
+      );
+      const atBoundary = this.evaluateClockAt(boundaryTime);
+      this.replaceSegmentsFromBoundary(boundaryTime, {
+        audioStartSeconds: boundaryTime,
+        bpm: this.state.bpm,
+        stepDurationSeconds: this.stepDurationSeconds,
+        timelineStartStep: atBoundary.timelineSteps,
+        unwrappedStartStep: atBoundary.unwrappedSteps,
+        elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
+        songLoop: this.resolveActiveSongLoop(),
+      });
+      this.updatePositionFromClock();
+    } else {
+      this.state.mode = mode;
+      this.updateMusicalPositionFromSteps(this.state.timelineSteps);
+    }
+    this.emitState();
+  }
+
+  /**
+   * Configures or clears the Song-mode `[startStep, endStep)` cycle/loop range.
+   * Only applies in `'song'` mode: starts before `startStep` play the intro
+   * once before entering `[startStep, endStep)`, starts or playing seeks at/beyond
+   * `endStep` jump to `startStep`, while stopped seeks may park anywhere.
+   */
+  setSongLoop(range?: SongLoopRange | null): void {
+    const next = normalizeSongLoopRange(range);
+    if (isSameSongLoopRange(this.songLoop, next)) return;
+
+    if (this.state.playing) {
+      this.updatePositionFromClock();
+      this.songLoop = next;
+      const now = this.context.currentTime;
+      const boundaryTime = Math.max(
+        now,
+        this.lastCommittedEventTime,
+        this.firstStepPending ? this.nextEventTime : -Infinity,
+      );
+      const atBoundary = this.evaluateClockAt(boundaryTime);
+      this.replaceSegmentsFromBoundary(boundaryTime, {
+        audioStartSeconds: boundaryTime,
+        bpm: this.state.bpm,
+        stepDurationSeconds: this.stepDurationSeconds,
+        timelineStartStep: atBoundary.timelineSteps,
+        unwrappedStartStep: atBoundary.unwrappedSteps,
+        elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
+        songLoop: this.resolveActiveSongLoop(),
+      });
+      this.updatePositionFromClock();
+    } else {
+      this.songLoop = next;
+      this.updateMusicalPositionFromSteps(this.state.timelineSteps);
+    }
+    this.emitState();
+  }
+
+  getSongLoop(): SongLoopRange | null {
+    return this.songLoop;
+  }
 
   /**
    * Song Mode owns its real end: the absolute step index at which no more
@@ -162,7 +363,7 @@ export class AudioClockTransport {
     // so musical position and scheduling stay intact.
     this.updatePositionFromClock();
     this.patternLoopSteps = next;
-    this.updateMusicalPosition(this.state.positionSeconds);
+    this.updateMusicalPositionFromSteps(this.state.timelineSteps);
     this.emitState();
   }
 
@@ -174,36 +375,57 @@ export class AudioClockTransport {
   start(): void {
     if (this.state.playing) return;
     const now = this.context.currentTime;
-    // Anchoring the clock origin and the first event time by the SAME lead keeps
-    // `nextEventTime - clockOrigin === positionSeconds`, so the reported position
-    // (currentTime - clockOrigin) and the event grid stay in lockstep — the
-    // take's timeline simply begins one lead later instead of drifting.
-    //
-    // Step identity is owned by the separate `nextAbsoluteStep` counter, which is
-    // seeded from the start position and is independent of the lead, so the lead
-    // cannot skip, duplicate or mis-number a step. Shifting only `nextEventTime`
-    // (leaving `clockOrigin = now - position`) is what would have been unsafe: it
-    // advances the derived position by a full lead and starts on the wrong step.
-    //
-    // The lead stays strictly inside the look-ahead window (see the constructor)
-    // so `schedule()` still emits step 0 inside `start()` rather than deferring
-    // it to the next timer tick.
-    //
-    // The reported position therefore trails the start position by exactly one
-    // lead until the first step sounds; from that instant onward position and
-    // audio stay in lockstep as before.
-    this.clockOrigin = now + this.startLeadSeconds - this.state.positionSeconds;
-    this.nextEventTime = now + this.startLeadSeconds;
-    this.nextAbsoluteStep = Math.floor(this.state.positionSeconds / this.stepDurationSeconds + 1e-9);
+    const stepDurationSeconds = this.stepDurationSeconds;
+    const firstStepAudioTime = now + this.startLeadSeconds;
+
+    let startTimelineSteps = this.state.timelineSteps;
+    let startUnwrappedSteps = this.state.unwrappedSteps;
+    const activeLoop = this.resolveActiveSongLoop();
+    if (activeLoop !== null && startTimelineSteps >= activeLoop.endStep - STEP_EPSILON) {
+      startTimelineSteps = activeLoop.startStep;
+      if (!this.inTakeSession) {
+        startUnwrappedSteps = startTimelineSteps;
+      }
+      this.state.timelineSteps = startTimelineSteps;
+      this.state.unwrappedSteps = startUnwrappedSteps;
+      this.applyTimelinePositionFields(startTimelineSteps);
+    }
+
+    const startElapsedSeconds = this.state.elapsedAudioSeconds;
+    const startFloorStep = Math.floor(startTimelineSteps + STEP_EPSILON);
+    const fracSteps = Math.max(0, startTimelineSteps - startFloorStep);
+
+    this.inTakeSession = true;
+    this.segments = [{
+      audioStartSeconds: firstStepAudioTime,
+      bpm: this.state.bpm,
+      stepDurationSeconds,
+      timelineStartStep: startTimelineSteps,
+      unwrappedStartStep: startUnwrappedSteps,
+      elapsedStartSeconds: startElapsedSeconds,
+      songLoop: activeLoop,
+    }];
+
+    this.nextTimelineStep = startFloorStep;
+    this.nextUnwrappedStep = Math.floor(startUnwrappedSteps + STEP_EPSILON);
+    this.nextEventTime = firstStepAudioTime;
+    this.lastCommittedEventTime = firstStepAudioTime - stepDurationSeconds;
+    this.firstStepPending = true;
+    this.firstStepRemainingFraction = fracSteps > STEP_EPSILON ? 1 - fracSteps : 1;
+    this.preStartTimelineLagActive = true;
+    this.segmentEventAnchorTime = firstStepAudioTime;
+    this.segmentStepOffset = 0;
+
     this.state.playing = true;
     this.schedule();
     this.emitState();
   }
 
   /**
-   * Pauses playback at the current clock position. Unlike `stop()`, the
-   * position (seconds, bar, step) is preserved so a following `start()`
-   * resumes exactly where the music stopped.
+   * Pauses playback at the current clock position. Unlike `stop()`, all clock
+   * coordinates (`timelineSteps`, `unwrappedSteps`, `elapsedAudioSeconds`,
+   * `timelineSeconds`/`positionSeconds`, `bar`, `step`) freeze at their
+   * current values so a subsequent `start()` resumes monotonically from here.
    */
   pause(): void { this.stop(false); }
 
@@ -214,7 +436,20 @@ export class AudioClockTransport {
       window.clearTimeout(this.timerId);
       this.timerId = null;
     }
+    this.segments = [];
+    this.firstStepPending = false;
+    this.preStartTimelineLagActive = false;
     if (resetPosition) {
+      this.inTakeSession = false;
+      this.hasCommittedInSession = false;
+      this.lastCommittedUnwrappedStep = 0;
+      this.lastCommittedEventTime = 0;
+      this.nextTimelineStep = 0;
+      this.nextUnwrappedStep = 0;
+      this.state.timelineSteps = 0;
+      this.state.unwrappedSteps = 0;
+      this.state.elapsedAudioSeconds = 0;
+      this.state.timelineSeconds = 0;
       this.state.positionSeconds = 0;
       this.state.step = 0;
       this.state.bar = 1;
@@ -222,14 +457,70 @@ export class AudioClockTransport {
     this.emitState();
   }
 
+  /**
+   * Moves the timeline playhead to `positionSeconds` (expressed on the current
+   * tempo grid). While playing (or paused inside an active take session),
+   * `unwrappedSteps` and `elapsedAudioSeconds` stay monotonically non-decreasing;
+   * when stopped cleanly before a take starts (or after `stop()`), both
+   * `timelineSteps` and `unwrappedSteps` move to the seek start cursor while
+   * `elapsedAudioSeconds` remains 0.
+   */
   seek(positionSeconds: number): void {
-    const next = Math.max(0, Number.isFinite(positionSeconds) ? positionSeconds : 0);
-    this.state.positionSeconds = next;
-    this.updateMusicalPosition(next);
+    const nextSeconds = Math.max(0, Number.isFinite(positionSeconds) ? positionSeconds : 0);
+    const stepDurationSeconds = this.stepDurationSeconds;
+    const rawTargetTimelineSteps = nextSeconds / stepDurationSeconds;
+
     if (this.state.playing) {
-      this.clockOrigin = this.context.currentTime - next;
-      this.nextEventTime = this.context.currentTime + 0.005;
-      this.nextAbsoluteStep = Math.floor(next / this.stepDurationSeconds + 1e-9);
+      const now = this.context.currentTime;
+      const beforeSeek = this.evaluateClockAt(now);
+      const firstPostSeekTime = now + 0.005;
+      const preservedUnwrapped = beforeSeek.unwrappedSteps;
+      const preservedElapsed = beforeSeek.elapsedAudioSeconds;
+      const activeLoop = this.resolveActiveSongLoop();
+      const wrappedToLoopStart = activeLoop !== null
+        && rawTargetTimelineSteps >= activeLoop.endStep - STEP_EPSILON;
+      const targetTimelineSteps = wrappedToLoopStart
+        ? activeLoop.startStep
+        : rawTargetTimelineSteps;
+      const targetSeconds = wrappedToLoopStart
+        ? targetTimelineSteps * stepDurationSeconds
+        : nextSeconds;
+      const targetFloorStep = Math.floor(targetTimelineSteps + STEP_EPSILON);
+      const fracSteps = Math.max(0, targetTimelineSteps - targetFloorStep);
+
+      this.segments = [{
+        audioStartSeconds: firstPostSeekTime,
+        bpm: this.state.bpm,
+        stepDurationSeconds,
+        timelineStartStep: targetTimelineSteps,
+        unwrappedStartStep: preservedUnwrapped,
+        elapsedStartSeconds: preservedElapsed,
+        songLoop: activeLoop,
+      }];
+
+      this.nextTimelineStep = targetFloorStep;
+      this.nextUnwrappedStep = this.hasCommittedInSession
+        ? Math.max(this.lastCommittedUnwrappedStep + 1, Math.floor(preservedUnwrapped + STEP_EPSILON) + 1)
+        : Math.floor(preservedUnwrapped + STEP_EPSILON);
+      this.nextEventTime = firstPostSeekTime;
+      this.lastCommittedEventTime = firstPostSeekTime - stepDurationSeconds;
+      this.firstStepPending = true;
+      this.firstStepRemainingFraction = fracSteps > STEP_EPSILON ? 1 - fracSteps : 1;
+      this.preStartTimelineLagActive = false;
+      this.segmentEventAnchorTime = firstPostSeekTime;
+      this.segmentStepOffset = 0;
+
+      this.state.timelineSteps = targetTimelineSteps;
+      this.state.unwrappedSteps = preservedUnwrapped;
+      this.state.elapsedAudioSeconds = preservedElapsed;
+      this.applyTimelinePositionFields(targetTimelineSteps, targetSeconds);
+    } else {
+      this.state.timelineSteps = rawTargetTimelineSteps;
+      if (!this.inTakeSession) {
+        this.state.unwrappedSteps = rawTargetTimelineSteps;
+        this.state.elapsedAudioSeconds = 0;
+      }
+      this.applyTimelinePositionFields(rawTargetTimelineSteps, nextSeconds);
     }
     this.emitState();
   }
@@ -245,24 +536,160 @@ export class AudioClockTransport {
       : this.stepsPerBar;
   }
 
+  private resolveActiveSongLoop(): SongLoopRange | null {
+    return this.state.mode === 'song' ? this.songLoop : null;
+  }
+
+  private replaceSegmentsFromBoundary(boundaryTime: number, replacement: ClockSegment): void {
+    this.segments = this.segments.filter(seg => seg.audioStartSeconds < boundaryTime - TIME_EPSILON);
+    this.segments.push(replacement);
+  }
+
+  private segmentGoverningBoundary(audioTime: number): ClockSegment | null {
+    let selected: ClockSegment | null = null;
+    for (const seg of this.segments) {
+      if (seg.audioStartSeconds <= audioTime + TIME_EPSILON) {
+        selected = seg;
+      } else {
+        break;
+      }
+    }
+    return selected ?? (this.segments[0] ?? null);
+  }
+
+  private evaluateClockAt(audioTime: number): {
+    timelineSteps: number;
+    unwrappedSteps: number;
+    elapsedAudioSeconds: number;
+  } {
+    const seg = this.segmentGoverningBoundary(audioTime);
+    if (!seg) {
+      return {
+        timelineSteps: this.state.timelineSteps,
+        unwrappedSteps: this.state.unwrappedSteps,
+        elapsedAudioSeconds: this.state.elapsedAudioSeconds,
+      };
+    }
+
+    const dt = Math.max(0, audioTime - seg.audioStartSeconds);
+    const deltaSteps = dt / seg.stepDurationSeconds;
+    const elapsedAudioSeconds = seg.elapsedStartSeconds + dt;
+    const unwrappedSteps = seg.unwrappedStartStep + deltaSteps;
+    const timelineDt = this.preStartTimelineLagActive && seg === this.segments[0]
+      ? audioTime - seg.audioStartSeconds
+      : dt;
+    const rawTimeline = Math.max(0, seg.timelineStartStep + timelineDt / seg.stepDurationSeconds);
+
+    let timelineSteps = rawTimeline;
+    const loop = seg.songLoop;
+    if (loop !== null && seg.timelineStartStep < loop.endStep - STEP_EPSILON) {
+      if (rawTimeline >= loop.endStep - STEP_EPSILON) {
+        const loopLength = loop.endStep - loop.startStep;
+        const offset = (rawTimeline - loop.startStep) % loopLength;
+        const normalized = offset < 0 ? offset + loopLength : offset;
+        timelineSteps = normalized >= loopLength - STEP_EPSILON
+          ? loop.startStep
+          : loop.startStep + normalized;
+      }
+    }
+
+    return { timelineSteps, unwrappedSteps, elapsedAudioSeconds };
+  }
+
   private schedule = (): void => {
     if (!this.state.playing) return;
     const horizon = this.context.currentTime + this.lookAheadSeconds;
+
     while (this.nextEventTime <= horizon) {
-      const absoluteStep = this.nextAbsoluteStep;
-      if (this.songEndSteps !== null && absoluteStep >= this.songEndSteps) {
+      const eventTime = this.nextEventTime;
+      const preEmitSegment = this.segmentGoverningBoundary(eventTime);
+      const preEmitLoop = preEmitSegment?.songLoop ?? null;
+
+      // Handle live `setSongLoop` shrinking while a previously uncommitted
+      // step index already sits at/beyond the newly active `loopEnd`.
+      if (
+        this.state.mode === 'song'
+        && preEmitLoop !== null
+        && this.nextTimelineStep >= preEmitLoop.endStep
+      ) {
+        const wrappedStep = preEmitLoop.startStep;
+        this.nextTimelineStep = wrappedStep;
+        const atBoundary = this.evaluateClockAt(eventTime);
+        this.replaceSegmentsFromBoundary(eventTime, {
+          audioStartSeconds: eventTime,
+          bpm: this.state.bpm,
+          stepDurationSeconds: this.stepDurationSeconds,
+          timelineStartStep: wrappedStep,
+          unwrappedStartStep: this.nextUnwrappedStep,
+          elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
+          songLoop: preEmitLoop,
+        });
+        this.firstStepPending = false;
+        this.segmentEventAnchorTime = eventTime;
+        this.segmentStepOffset = 0;
+      }
+
+      const timelineStep = this.nextTimelineStep;
+      const unwrappedStep = this.nextUnwrappedStep;
+      const stepSegment = this.segmentGoverningBoundary(eventTime);
+      const stepLoopActive = this.state.mode === 'song' && (stepSegment?.songLoop ?? null) !== null;
+
+      if (!stepLoopActive && this.songEndSteps !== null && timelineStep >= this.songEndSteps) {
         this.finishAtSongEnd();
         return;
       }
+
       this.callbacks.onStep?.(
-        absoluteStep % this.stepLoopLength,
-        Math.floor(absoluteStep / this.stepsPerBar) + 1,
-        this.nextEventTime,
-        absoluteStep,
+        timelineStep % this.stepLoopLength,
+        Math.floor(timelineStep / this.stepsPerBar) + 1,
+        eventTime,
+        unwrappedStep,
       );
-      this.nextEventTime += this.stepDurationSeconds;
-      this.nextAbsoluteStep += 1;
+
+      this.lastCommittedEventTime = eventTime;
+      this.lastCommittedUnwrappedStep = unwrappedStep;
+      this.hasCommittedInSession = true;
+
+      const currentStepSeconds = this.stepDurationSeconds;
+      let upcomingEventTime: number;
+      if (this.firstStepPending) {
+        this.firstStepPending = false;
+        this.segmentEventAnchorTime = eventTime + this.firstStepRemainingFraction * currentStepSeconds;
+        this.segmentStepOffset = 0;
+        upcomingEventTime = this.segmentEventAnchorTime;
+      } else {
+        this.segmentStepOffset += 1;
+        upcomingEventTime = eventTime + currentStepSeconds;
+      }
+
+      const advancedTimelineStep = timelineStep + 1;
+      const nextUnwrappedStep = unwrappedStep + 1;
+
+      const activeLoop = stepLoopActive ? (stepSegment?.songLoop ?? null) : null;
+      if (activeLoop !== null && timelineStep < activeLoop.endStep && advancedTimelineStep >= activeLoop.endStep) {
+        const wrappedStart = activeLoop.startStep;
+        const atWrap = this.evaluateClockAt(upcomingEventTime);
+        this.nextTimelineStep = wrappedStart;
+        this.nextUnwrappedStep = nextUnwrappedStep;
+        this.nextEventTime = upcomingEventTime;
+        this.replaceSegmentsFromBoundary(upcomingEventTime, {
+          audioStartSeconds: upcomingEventTime,
+          bpm: this.state.bpm,
+          stepDurationSeconds: currentStepSeconds,
+          timelineStartStep: wrappedStart,
+          unwrappedStartStep: nextUnwrappedStep,
+          elapsedStartSeconds: atWrap.elapsedAudioSeconds,
+          songLoop: activeLoop,
+        });
+        this.segmentEventAnchorTime = upcomingEventTime;
+        this.segmentStepOffset = 0;
+      } else {
+        this.nextTimelineStep = advancedTimelineStep;
+        this.nextUnwrappedStep = nextUnwrappedStep;
+        this.nextEventTime = upcomingEventTime;
+      }
     }
+
     this.updatePositionFromClock();
     this.emitState();
     this.timerId = window.setTimeout(this.schedule, this.scheduleIntervalMs);
@@ -274,27 +701,48 @@ export class AudioClockTransport {
    * position is the first silent position after the arrangement.
    */
   private finishAtSongEnd(): void {
+    const endBoundaryTime = this.nextEventTime;
+    const atEnd = this.evaluateClockAt(endBoundaryTime);
+    const endSteps = this.songEndSteps!;
+    const endPositionSeconds = endSteps * this.stepDurationSeconds;
+
     this.state.playing = false;
     if (this.timerId !== null) {
       window.clearTimeout(this.timerId);
       this.timerId = null;
     }
-    const endPositionSeconds = this.songEndSteps * this.stepDurationSeconds;
-    this.state.positionSeconds = endPositionSeconds;
-    this.updateMusicalPosition(endPositionSeconds);
+    this.segments = [];
+    this.firstStepPending = false;
+    this.preStartTimelineLagActive = false;
+    this.state.timelineSteps = endSteps;
+    this.state.unwrappedSteps = Math.max(this.state.unwrappedSteps, atEnd.unwrappedSteps, this.nextUnwrappedStep);
+    this.state.elapsedAudioSeconds = Math.max(this.state.elapsedAudioSeconds, atEnd.elapsedAudioSeconds);
+    this.applyTimelinePositionFields(endSteps, endPositionSeconds);
     this.callbacks.onSongEnd?.();
     this.emitState();
   }
 
   private updatePositionFromClock(): void {
     if (!this.state.playing) return;
-    const position = Math.max(0, this.context.currentTime - this.clockOrigin);
-    this.state.positionSeconds = position;
-    this.updateMusicalPosition(position);
+    if (this.preStartTimelineLagActive && this.segments[0] && this.context.currentTime >= this.segments[0].audioStartSeconds) {
+      this.preStartTimelineLagActive = false;
+    }
+    const evaluated = this.evaluateClockAt(this.context.currentTime);
+    this.state.timelineSteps = evaluated.timelineSteps;
+    this.state.unwrappedSteps = Math.max(this.state.unwrappedSteps, evaluated.unwrappedSteps);
+    this.state.elapsedAudioSeconds = Math.max(this.state.elapsedAudioSeconds, evaluated.elapsedAudioSeconds);
+    this.applyTimelinePositionFields(evaluated.timelineSteps);
   }
 
-  private updateMusicalPosition(position: number): void {
-    const absoluteStep = Math.floor(position / this.stepDurationSeconds + 1e-9);
+  private applyTimelinePositionFields(timelineSteps: number, explicitTimelineSeconds?: number): void {
+    const seconds = explicitTimelineSeconds ?? timelineSteps * this.stepDurationSeconds;
+    this.state.timelineSeconds = seconds;
+    this.state.positionSeconds = seconds;
+    this.updateMusicalPositionFromSteps(timelineSteps);
+  }
+
+  private updateMusicalPositionFromSteps(timelineSteps: number): void {
+    const absoluteStep = Math.floor(Math.max(0, timelineSteps) + STEP_EPSILON);
     this.state.step = absoluteStep % this.stepLoopLength;
     this.state.bar = Math.floor(absoluteStep / this.stepsPerBar) + 1;
   }
