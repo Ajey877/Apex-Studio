@@ -181,6 +181,19 @@ export class AudioClockTransport {
   }
 
   /**
+   * Compatibility audio-clock origin of the current tempo-grid timeline
+   * (`seg.audioStartSeconds - seg.timelineStartStep * seg.stepDurationSeconds`),
+   * used by browser capture parity alignment (`realtimeExportParity.spec.ts`).
+   */
+  get clockOrigin(): number {
+    const seg = this.state.playing
+      ? this.segmentGoverningBoundary(this.context.currentTime)
+      : null;
+    if (!seg) return 0;
+    return seg.audioStartSeconds - seg.timelineStartStep * seg.stepDurationSeconds;
+  }
+
+  /**
    * Phase 1J + Phase 16B Stage 1:
    * Preserves musical timeline position (`timelineSteps`) across BPM changes
    * while recording a new piecewise `ClockSegment` so `unwrappedSteps` and

@@ -728,6 +728,13 @@ describe('Phase 16B Stage 1 — AudioEngine.setPlaylistLoop & positionSeconds co
       assertClose(pos.positionSteps, 12);
       assertClose(pos.elapsedAudioSeconds, 0);
 
+      // Compatibility clockOrigin getter matches legacy start-lead / tempo-grid origin:
+      tr.seek(0);
+      tr.start();
+      assertClose((tr as unknown as { clockOrigin: number }).clockOrigin, ctx.currentTime + START_LEAD_SECONDS);
+      tr.stop();
+      assertClose((tr as unknown as { clockOrigin: number }).clockOrigin, 0);
+
       // Pure resolver quantization check across meters:
       assert.deepEqual(resolveSongLoopStepRange({ enabled: true, startBar: 0.25, endBar: 1 }, [4, 4]), { startStep: 4, endStep: 16 });
       assert.deepEqual(resolveSongLoopStepRange({ enabled: true, startBar: 0.5, endBar: 1.5 }, [7, 8]), { startStep: 7, endStep: 21 });
