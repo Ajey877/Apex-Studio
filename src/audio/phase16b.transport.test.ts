@@ -17,7 +17,12 @@
  */
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { AudioClockTransport, START_LEAD_SECONDS } from './transport';
+import {
+  AudioClockTransport,
+  START_LEAD_SECONDS,
+  type SongLoopWrapCancelledEvent,
+  type SongLoopWrapEvent,
+} from './transport';
 import { audioEngine } from './audioEngine';
 import { resolveSongLoopStepRange } from '../music/playlistLoop';
 
@@ -94,6 +99,10 @@ interface StepRecord {
   timelineStepFromBarAndStep: number;
 }
 
+type WrapLifecycleRecord =
+  | (SongLoopWrapEvent & { kind: 'scheduled' | 'boundary'; deliveryClockTime: number })
+  | (SongLoopWrapCancelledEvent & { kind: 'cancelled'; deliveryClockTime: number });
+
 function createHarness(options: {
   bpm?: number;
   mode?: 'pat' | 'song';
@@ -109,6 +118,7 @@ function createHarness(options: {
     scheduleIntervalMs: options.scheduleIntervalMs ?? 25,
   });
   const events: StepRecord[] = [];
+  const wrapEvents: WrapLifecycleRecord[] = [];
   let songEndCount = 0;
 
   transport.setCallbacks({
@@ -126,6 +136,15 @@ function createHarness(options: {
     },
     onSongEnd: () => {
       songEndCount += 1;
+    },
+    onSongLoopWrapScheduled: (event) => {
+      wrapEvents.push({ ...event, kind: 'scheduled', deliveryClockTime: ctx.currentTime });
+    },
+    onSongLoopBoundary: (event) => {
+      wrapEvents.push({ ...event, kind: 'boundary', deliveryClockTime: ctx.currentTime });
+    },
+    onSongLoopWrapCancelled: (event) => {
+      wrapEvents.push({ ...event, kind: 'cancelled', deliveryClockTime: ctx.currentTime });
     },
   });
 
@@ -149,7 +168,7 @@ function createHarness(options: {
     for (const cb of pending) cb();
   };
 
-  return { ctx, transport, events, getSongEnds: () => songEndCount, pumpUntil, pumpOnceAt };
+  return { ctx, transport, events, wrapEvents, getSongEnds: () => songEndCount, pumpUntil, pumpOnceAt };
 }
 
 function assertClose(actual: number, expected: number, eps = 1e-9, msg?: string) {
@@ -216,12 +235,18 @@ describe('Phase 16B Stage 1 — AudioClockTransport tempo changes & monotonic co
       );
     }
 
-    // Verify exact piecewise segment accumulation & no skipped/duplicated steps
+    // Verify exact piecewise segment accumulation & obsolete past-segment compaction
     const final = h.transport.getState();
     assertClose(final.elapsedAudioSeconds, 1.50, 1e-9, 'total active audio seconds equals wall elapsed minus start lead');
-    // Without loops, timelineSteps equals unwrappedSteps; speed up & slow down preserved continuous step progression:
+    assertClose(before240.unwrappedSteps, 4.0, 1e-9);
+    assertClose(before60.unwrappedSteps, 12.0, 1e-9);
+    // At t = 1.03, step 12 @ 1.0925 was already committed in the 0.1s lookahead window,
+    // so 60 BPM begins at boundary 1.0925: 4 + 9 + (1.53 - 1.0925)/0.25 = 14.75 steps.
+    assertClose(final.unwrappedSteps, 14.75, 1e-9, 'exact piecewise step accumulation across 120 -> 240 -> 60 BPM');
     assert.ok(final.unwrappedSteps > before60.unwrappedSteps && before60.unwrappedSteps > before240.unwrappedSteps);
-    assert.ok(h.transport.getClockSegments().length >= 3, 'piecewise ClockSegment[] recorded each tempo transition');
+    // Past tempo segments are compacted once currentTime and nextEventTime advance past them:
+    assert.equal(h.transport.getClockSegments().length, 1, 'obsolete historical segments compacted cleanly');
+    assert.equal(h.transport.getClockSegments()[0].bpm, 60);
 
     for (let i = 1; i < h.events.length; i += 1) {
       assert.ok(h.events[i].audioTime > h.events[i - 1].audioTime, 'scheduled audioTimes strictly increase');
@@ -810,5 +835,406 @@ describe('Phase 16B Stage 1 — AudioEngine.setPlaylistLoop & positionSeconds co
       eng.bpm = saved.bpm;
       eng.playlistLoop = saved.playlistLoop;
     }
+  });
+});
+
+describe('Phase 16B Stage 1 — Song loop wrap lifecycle events', () => {
+  it('distinguishes lookahead scheduling from actual AudioContext boundary and emits each wrap at most once with exact wrapAudioTime', () => {
+    const h = createHarness({
+      bpm: 120,
+      mode: 'song',
+      lookAheadSeconds: 0.1,
+      scheduleIntervalMs: 25,
+      songLoop: { startStep: 0, endStep: 4 },
+    });
+
+    const expectedStep3Time = START_LEAD_SECONDS + 3 * 0.125; // 0.405 s
+    const expectedWrap1Time = START_LEAD_SECONDS + 4 * 0.125; // 0.530 s
+    const expectedWrap2Time = START_LEAD_SECONDS + 8 * 0.125; // 1.030 s
+
+    h.transport.start();
+    // Pump just before step 3 enters lookahead (horizon = 0.390 < 0.405)
+    h.pumpUntil(expectedStep3Time - 0.115);
+    assert.equal(h.wrapEvents.length, 0, 'no wrap scheduled before boundary segment commits in lookahead');
+
+    // Pump past step 3 entering lookahead (horizon = 0.410 >= 0.405) without reaching wrap1 (0.530 s)
+    h.pumpOnceAt(expectedStep3Time - 0.095);
+    const scheduled1 = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+    const boundariesBefore1 = h.wrapEvents.filter((e) => e.kind === 'boundary');
+    assert.equal(scheduled1.length, 1, 'wrap 1 scheduled once in lookahead');
+    assert.equal(boundariesBefore1.length, 0, 'boundary callback must NOT fire before AudioContext reaches wrapAudioTime');
+    assert.equal(scheduled1[0].wrapId, 1);
+    assertClose(scheduled1[0].wrapAudioTime, expectedWrap1Time, 1e-12);
+    assert.equal(scheduled1[0].fromTimelineStep, 4);
+    assert.equal(scheduled1[0].toTimelineStep, 0);
+    assert.equal(scheduled1[0].unwrappedStep, 4);
+    assert.equal(scheduled1[0].loopStartStep, 0);
+    assert.equal(scheduled1[0].loopEndStep, 4);
+    assert.ok(scheduled1[0].deliveryClockTime < scheduled1[0].wrapAudioTime, 'scheduled delivery occurs ahead of wrapAudioTime');
+
+    // Repeated ticks/reads while still before 0.530 s must not duplicate scheduled or boundary
+    h.pumpOnceAt(expectedWrap1Time - 0.02);
+    h.transport.getState();
+    assert.equal(h.wrapEvents.filter((e) => e.kind === 'scheduled').length, 1);
+    assert.equal(h.wrapEvents.filter((e) => e.kind === 'boundary').length, 0);
+
+    // Cross slightly past wrapAudioTime (0.537 s) -> boundary delivers exact wrapAudioTime (0.530 s), not deliveryClockTime (0.537 s)
+    h.pumpOnceAt(expectedWrap1Time + 0.007);
+    h.transport.getState(); // repeated read after boundary must not duplicate boundary event
+    const boundariesAfter1 = h.wrapEvents.filter((e) => e.kind === 'boundary');
+    assert.equal(boundariesAfter1.length, 1, 'boundary fires exactly once');
+    assert.equal(boundariesAfter1[0].wrapId, scheduled1[0].wrapId);
+    assertClose(boundariesAfter1[0].wrapAudioTime, expectedWrap1Time, 1e-12);
+    assert.ok(boundariesAfter1[0].deliveryClockTime > boundariesAfter1[0].wrapAudioTime);
+
+    // Pump across wrap 2 as well and verify distinct monotonic wrapId and zero duplicate emissions
+    h.pumpUntil(expectedWrap2Time + 0.02);
+    const allScheduled = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+    const allBoundaries = h.wrapEvents.filter((e) => e.kind === 'boundary');
+    const allCancelled = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+    assert.equal(allCancelled.length, 0);
+    assert.deepEqual(allScheduled.map((e) => e.wrapId), [1, 2]);
+    assert.deepEqual(allBoundaries.map((e) => e.wrapId), [1, 2]);
+    assertClose(allScheduled[1].wrapAudioTime, expectedWrap2Time, 1e-12);
+    assertClose(allBoundaries[1].wrapAudioTime, expectedWrap2Time, 1e-12);
+  });
+
+  it('cancels pending wrap on seek() before boundary and never subsequently emits onSongLoopBoundary for cancelled wrapId', () => {
+    const h = createHarness({
+      bpm: 120,
+      mode: 'song',
+      lookAheadSeconds: 0.1,
+      scheduleIntervalMs: 25,
+      songLoop: { startStep: 0, endStep: 4 },
+    });
+
+    const wrap1Time = START_LEAD_SECONDS + 4 * 0.125; // 0.530 s
+    h.transport.start();
+    h.pumpOnceAt(wrap1Time - 0.05); // step 0 (post-wrap) + wrap 1 committed in lookahead
+    const scheduledBeforeSeek = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+    assert.equal(scheduledBeforeSeek.length, 1);
+    const cancelledId = scheduledBeforeSeek[0].wrapId;
+
+    // Seek to step 1 at t = 0.490 s (before wrap1Time 0.530 s)
+    h.ctx.currentTime = wrap1Time - 0.04;
+    h.transport.seek(0.125); // 1 step @ 120 BPM
+
+    const cancelled = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+    assert.equal(cancelled.length, 1);
+    assert.equal(cancelled[0].wrapId, cancelledId);
+    assert.equal(cancelled[0].reason, 'seek');
+    assertClose(cancelled[0].wrapAudioTime, wrap1Time, 1e-12);
+
+    // Advance well past the old wrap1Time (0.530 s) and through the post-seek wrap
+    h.pumpUntil(wrap1Time + 0.50);
+    const boundaries = h.wrapEvents.filter((e) => e.kind === 'boundary');
+    assert.ok(boundaries.length >= 1, 'post-seek wrap reaches boundary cleanly');
+    assert.ok(
+      boundaries.every((b) => b.wrapId !== cancelledId),
+      'cancelled wrapId must NEVER emit onSongLoopBoundary',
+    );
+    assert.ok(boundaries[0].wrapId > cancelledId);
+  });
+
+  it('cancels pending wrap on stop() / pause before boundary without ever firing boundary, while flushing already-reached boundaries', () => {
+    const h = createHarness({
+      bpm: 120,
+      mode: 'song',
+      lookAheadSeconds: 0.1,
+      scheduleIntervalMs: 25,
+      songLoop: { startStep: 0, endStep: 4 },
+    });
+
+    const wrap1Time = START_LEAD_SECONDS + 4 * 0.125; // 0.530 s
+    h.transport.start();
+    h.pumpOnceAt(wrap1Time - 0.05);
+    const scheduled1 = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+    assert.equal(scheduled1.length, 1);
+
+    // Pause before boundary -> cancels with 'stop'
+    h.ctx.currentTime = wrap1Time - 0.02;
+    h.transport.stop(false);
+    const cancelledOnPause = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+    assert.equal(cancelledOnPause.length, 1);
+    assert.equal(cancelledOnPause[0].wrapId, scheduled1[0].wrapId);
+    assert.equal(cancelledOnPause[0].reason, 'stop');
+
+    // Advance AudioContext clock across old wrap1Time while paused, then resume -> old wrap must never emit boundary
+    h.ctx.currentTime = wrap1Time + 0.25;
+    assert.equal(h.wrapEvents.filter((e) => e.kind === 'boundary').length, 0);
+    h.transport.start();
+    const postResumeBoundaryTarget = h.ctx.currentTime + 0.50;
+    h.pumpUntil(postResumeBoundaryTarget);
+
+    const boundaries = h.wrapEvents.filter((e) => e.kind === 'boundary');
+    assert.ok(boundaries.length >= 1);
+    assert.ok(boundaries.every((b) => b.wrapId !== scheduled1[0].wrapId));
+
+    // Stop AFTER a later wrap boundary has already been reached -> boundary fires before stop, NOT cancelled
+    const scheduledLater = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+    const latestScheduled = scheduledLater[scheduledLater.length - 1];
+    if (h.ctx.currentTime < latestScheduled.wrapAudioTime) {
+      h.ctx.currentTime = latestScheduled.wrapAudioTime;
+    }
+    h.transport.stop(true);
+    const boundariesAtStop = h.wrapEvents.filter((e) => e.kind === 'boundary' && e.wrapId === latestScheduled.wrapId);
+    const cancelledAtStop = h.wrapEvents.filter((e) => e.kind === 'cancelled' && e.wrapId === latestScheduled.wrapId);
+    assert.equal(boundariesAtStop.length, 1, 'already-reached wrap emits boundary rather than cancellation');
+    assert.equal(cancelledAtStop.length, 0);
+  });
+
+  it('cancels/reschedules uncommitted wrap on live setSongLoop() expansion, replacement, and setMode("pat")', () => {
+    // 1. Expansion before post-wrap step commits -> cancels pending wrap cleanly without wrapping
+    {
+      const h = createHarness({
+        bpm: 120,
+        mode: 'song',
+        lookAheadSeconds: 0.05,
+        scheduleIntervalMs: 25,
+        songLoop: { startStep: 0, endStep: 4 },
+      });
+
+      const lead = Math.min(START_LEAD_SECONDS, 0.05 * 0.5); // 0.025 s
+      const oldWrapTime = lead + 4 * 0.125; // 0.525 s
+      h.transport.start();
+      // At t = 0.400, step 3 (0.400) is committed, wrap 1 (4 -> 0 @ 0.525) is scheduled in lookahead/segment,
+      // while post-wrap step at 0.525 has NOT yet committed to onStep (horizon = 0.450 < 0.525).
+      h.pumpUntil(0.400);
+      const scheduledBefore = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+      assert.equal(scheduledBefore.length, 1);
+      const wrap1Id = scheduledBefore[0].wrapId;
+
+      h.transport.setSongLoop({ startStep: 0, endStep: 8 });
+      const cancelled = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+      assert.equal(cancelled.length, 1);
+      assert.equal(cancelled[0].wrapId, wrap1Id);
+      assert.equal(cancelled[0].reason, 'loop-change');
+
+      // Pump past oldWrapTime (0.525) through the expanded wrap at step 8 (1.025)
+      h.pumpUntil(lead + 8 * 0.125 + 0.02);
+      assert.ok(
+        h.events.some((e) => e.step === 4 && e.bar === 1 && Math.abs(e.audioTime - oldWrapTime) <= 1e-12),
+        'expanded loop plays step 4 linearly at old wrap time without wrapping',
+      );
+      const boundaries = h.wrapEvents.filter((e) => e.kind === 'boundary');
+      assert.ok(boundaries.every((b) => b.wrapId !== wrap1Id), 'invalidated wrap never emits boundary');
+      assert.equal(boundaries.length, 1);
+      assert.equal(boundaries[0].fromTimelineStep, 8);
+      assert.equal(boundaries[0].toTimelineStep, 0);
+    }
+
+    // 2. Replacement of loopStart before post-wrap step commits -> cancels old wrap and schedules replacement wrap
+    {
+      const h = createHarness({
+        bpm: 120,
+        mode: 'song',
+        lookAheadSeconds: 0.05,
+        scheduleIntervalMs: 25,
+        songLoop: { startStep: 0, endStep: 4 },
+      });
+
+      const lead = Math.min(START_LEAD_SECONDS, 0.05 * 0.5); // 0.025 s
+      const wrapTime = lead + 4 * 0.125; // 0.525 s
+      h.transport.start();
+      h.pumpUntil(0.400);
+      const firstId = h.wrapEvents.find((e) => e.kind === 'scheduled')?.wrapId;
+      assert.equal(firstId, 1);
+
+      // Update startStep 0 -> 2 while endStep remains 4: cancels wrap 1 and schedules wrap 2 (4 -> 2 @ 0.525)
+      h.transport.setSongLoop({ startStep: 2, endStep: 4 });
+      const cancelled = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+      const scheduled = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+      assert.equal(cancelled.length, 1);
+      assert.equal(cancelled[0].wrapId, 1);
+      assert.equal(cancelled[0].reason, 'loop-change');
+      assert.equal(scheduled.length, 2);
+      assert.equal(scheduled[1].wrapId, 2);
+      assert.equal(scheduled[1].toTimelineStep, 2);
+      assertClose(scheduled[1].wrapAudioTime, wrapTime, 1e-12);
+
+      h.pumpUntil(wrapTime + 0.02);
+      const boundaries = h.wrapEvents.filter((e) => e.kind === 'boundary');
+      assert.deepEqual(boundaries.map((b) => b.wrapId), [2]);
+      assert.ok(
+        h.events.some((e) => e.step === 2 && e.bar === 1 && Math.abs(e.audioTime - wrapTime) <= 1e-12),
+        'onStep plays new loopStart 2 at exact wrap time',
+      );
+    }
+
+    // 3. Mode switch song -> pat before post-wrap step commits cancels with 'mode-change'
+    {
+      const h = createHarness({
+        bpm: 120,
+        mode: 'song',
+        lookAheadSeconds: 0.05,
+        scheduleIntervalMs: 25,
+        songLoop: { startStep: 0, endStep: 4 },
+      });
+
+      h.transport.start();
+      h.pumpUntil(0.400);
+      assert.equal(h.wrapEvents.filter((e) => e.kind === 'scheduled').length, 1);
+
+      h.transport.setMode('pat');
+      const cancelled = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+      assert.equal(cancelled.length, 1);
+      assert.equal(cancelled[0].reason, 'mode-change');
+
+      h.pumpUntil(0.65);
+      assert.equal(h.wrapEvents.filter((e) => e.kind === 'boundary').length, 0);
+      assert.ok(h.events.some((e) => e.step === 4 && e.bar === 1), 'continues linearly in Pattern mode');
+    }
+  });
+
+  it('reconciles pending uncommitted wrap timestamp on live setBpm() via tempo-change cancel + reschedule', () => {
+    const h = createHarness({
+      bpm: 120,
+      mode: 'song',
+      lookAheadSeconds: 0.05,
+      scheduleIntervalMs: 25,
+      songLoop: { startStep: 0, endStep: 4 },
+    });
+
+    const lead = Math.min(START_LEAD_SECONDS, 0.05 * 0.5); // 0.025 s
+    const oldWrapTime = lead + 4 * 0.125; // 0.525 s
+    const newWrapTime = lead + 3 * 0.125 + 0.0625; // 0.4625 s
+
+    h.transport.start();
+    // At t = 0.400, step 3 (0.400) is committed; old wrap @ 0.525 is pending & uncommitted (0.450 < 0.525)
+    h.pumpUntil(0.400);
+    const oldScheduled = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+    assert.equal(oldScheduled.length, 1);
+    assertClose(oldScheduled[0].wrapAudioTime, oldWrapTime, 1e-12);
+
+    // Double BPM to 240 -> segment after 0.400 uses 0.0625s/step -> new wrap moves earlier to 0.4625 s!
+    h.transport.setBpm(240);
+    const cancelled = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+    const scheduled = h.wrapEvents.filter((e) => e.kind === 'scheduled');
+    assert.equal(cancelled.length, 1);
+    assert.equal(cancelled[0].wrapId, oldScheduled[0].wrapId);
+    assert.equal(cancelled[0].reason, 'tempo-change');
+    assert.equal(scheduled.length, 2);
+    assertClose(scheduled[1].wrapAudioTime, newWrapTime, 1e-12);
+
+    h.pumpUntil(0.48);
+    const boundaries = h.wrapEvents.filter((e) => e.kind === 'boundary');
+    assert.equal(boundaries.length, 1);
+    assert.equal(boundaries[0].wrapId, scheduled[1].wrapId);
+    assertClose(boundaries[0].wrapAudioTime, newWrapTime, 1e-12);
+  });
+});
+
+describe('Phase 16B Stage 1 — ClockSegment compaction stress test', () => {
+  it('keeps ClockSegment history bounded across 300+ repeated 1-step wraps while preserving strict timestamps, unwrapped steps, elapsed seconds, and live BPM transitions', () => {
+    const h = createHarness({
+      bpm: 120,
+      mode: 'song',
+      lookAheadSeconds: 0.1,
+      scheduleIntervalMs: 25,
+      songLoop: { startStep: 0, endStep: 1 },
+    });
+
+    h.transport.start();
+    let maxSegmentsAt120 = h.transport.getClockSegments().length;
+    let prevElapsed = -Infinity;
+    let prevUnwrapped = -Infinity;
+
+    // Phase 1: 150 one-step wraps at 120 BPM (0.125s/step)
+    const phase1End = START_LEAD_SECONDS + 150 * 0.125;
+    while (h.ctx.currentTime < phase1End - 1e-12) {
+      h.pumpOnceAt(Math.min(phase1End, Number((h.ctx.currentTime + 0.015).toFixed(12))));
+      const st = h.transport.getState();
+      assert.ok(st.elapsedAudioSeconds >= prevElapsed - 1e-12, 'elapsedAudioSeconds must remain monotonic');
+      assert.ok(st.unwrappedSteps >= prevUnwrapped - 1e-12, 'unwrappedSteps must remain monotonic');
+      prevElapsed = st.elapsedAudioSeconds;
+      prevUnwrapped = st.unwrappedSteps;
+      maxSegmentsAt120 = Math.max(maxSegmentsAt120, h.transport.getClockSegments().length);
+    }
+
+    assert.ok(maxSegmentsAt120 <= 3, `expected bounded segment count <= 3 at 120 BPM, got ${maxSegmentsAt120}`);
+    assert.ok(h.events.length >= 150);
+
+    // Phase 2: Mid-stream BPM jump to 240 BPM (0.0625s/step) for 100 wraps (tests lookahead + BPM change after compaction)
+    const eventsBefore240 = h.events.length;
+    h.transport.setBpm(240);
+    const phase2Duration = 100 * 0.0625;
+    const phase2End = Number((h.ctx.currentTime + phase2Duration).toFixed(12));
+    let maxSegmentsAt240 = h.transport.getClockSegments().length;
+    while (h.ctx.currentTime < phase2End - 1e-12) {
+      h.pumpOnceAt(Math.min(phase2End, Number((h.ctx.currentTime + 0.01).toFixed(12))));
+      const st = h.transport.getState();
+      assert.ok(st.elapsedAudioSeconds >= prevElapsed - 1e-12);
+      assert.ok(st.unwrappedSteps >= prevUnwrapped - 1e-12);
+      prevElapsed = st.elapsedAudioSeconds;
+      prevUnwrapped = st.unwrappedSteps;
+      maxSegmentsAt240 = Math.max(maxSegmentsAt240, h.transport.getClockSegments().length);
+    }
+
+    assert.ok(maxSegmentsAt240 <= 4, `expected bounded segment count <= 4 at 240 BPM, got ${maxSegmentsAt240}`);
+    assert.ok(h.events.length > eventsBefore240 + 95);
+
+    // Phase 3: High-tempo 480 BPM (0.03125s/step) for another 100+ wraps, then slow back down to 90 BPM
+    h.transport.setBpm(480);
+    const phase3End = Number((h.ctx.currentTime + 3.2).toFixed(12));
+    let maxSegmentsAt480 = h.transport.getClockSegments().length;
+    while (h.ctx.currentTime < phase3End - 1e-12) {
+      h.pumpOnceAt(Math.min(phase3End, Number((h.ctx.currentTime + 0.012).toFixed(12))));
+      const st = h.transport.getState();
+      assert.ok(st.elapsedAudioSeconds >= prevElapsed - 1e-12);
+      assert.ok(st.unwrappedSteps >= prevUnwrapped - 1e-12);
+      prevElapsed = st.elapsedAudioSeconds;
+      prevUnwrapped = st.unwrappedSteps;
+      maxSegmentsAt480 = Math.max(maxSegmentsAt480, h.transport.getClockSegments().length);
+    }
+    assert.ok(maxSegmentsAt480 <= 6, `expected bounded segment count <= 6 at 480 BPM, got ${maxSegmentsAt480}`);
+
+    h.transport.setBpm(90);
+    const phase4Start = h.ctx.currentTime;
+    h.pumpUntil(phase4Start + 1.0, 0.02);
+
+    // Flush remaining committed boundary events by pumping slightly further, verify final segment tail
+    const totalWrapsScheduled = h.wrapEvents.filter((e) => e.kind === 'scheduled').length;
+    assert.ok(totalWrapsScheduled >= 340, `expected > 340 loop wraps across stress run, got ${totalWrapsScheduled}`);
+    assert.ok(
+      h.transport.getClockSegments().length <= 4,
+      `segment history stayed strictly bounded (${h.transport.getClockSegments().length}) after ${totalWrapsScheduled} wraps`,
+    );
+
+    // Verify zero skipped/duplicated unwrapped steps, exact step 0 timeline containment, and strictly increasing audioTimes
+    assert.equal(h.events[0].absoluteStep, 0);
+    for (let i = 0; i < h.events.length; i += 1) {
+      assert.equal(h.events[i].step, 0);
+      assert.equal(h.events[i].bar, 1);
+      assert.equal(h.events[i].absoluteStep, i, `step index ${i} must stay continuous across compaction & BPM transitions`);
+      if (i > 0) {
+        assert.ok(
+          h.events[i].audioTime > h.events[i - 1].audioTime,
+          `audioTime strictly increasing at event ${i}: ${h.events[i - 1].audioTime} -> ${h.events[i].audioTime}`,
+        );
+      }
+    }
+
+    // Verify exact wrap lifecycle parity (ignoring only wraps still sitting in future lookahead or replaced on BPM boundary)
+    const boundaries = h.wrapEvents.filter((e) => e.kind === 'boundary');
+    const cancelled = h.wrapEvents.filter((e) => e.kind === 'cancelled');
+    assert.ok(boundaries.length >= 340);
+    assert.ok(cancelled.every((c) => c.reason === 'tempo-change'));
+    const boundaryIds = new Set(boundaries.map((b) => b.wrapId));
+    for (const c of cancelled) {
+      assert.ok(!boundaryIds.has(c.wrapId), `cancelled wrapId ${c.wrapId} must never emit boundary`);
+    }
+    for (let i = 1; i < boundaries.length; i += 1) {
+      assert.ok(boundaries[i].wrapId > boundaries[i - 1].wrapId);
+      assert.ok(boundaries[i].wrapAudioTime > boundaries[i - 1].wrapAudioTime);
+    }
+
+    const finalState = h.transport.getState();
+    assertClose(finalState.elapsedAudioSeconds, h.ctx.currentTime - START_LEAD_SECONDS, 1e-9);
+    assert.ok(
+      finalState.timelineSteps >= 0 && finalState.timelineSteps < 1,
+      `timelineSteps must stay inside [0, 1), got ${finalState.timelineSteps}`,
+    );
+    assert.ok(finalState.unwrappedSteps >= 350, `expected unwrappedSteps >= 350, got ${finalState.unwrappedSteps}`);
+    assertClose(finalState.timelineSeconds, finalState.timelineSteps * (60 / 90 / 4), 1e-9);
   });
 });

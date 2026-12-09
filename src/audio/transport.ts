@@ -63,11 +63,48 @@ export interface TransportState {
   bar: number;
 }
 
+export type SongLoopWrapCancelReason =
+  | 'seek'
+  | 'stop'
+  | 'loop-change'
+  | 'mode-change'
+  | 'tempo-change';
+
+/**
+ * Lifecycle payload describing a single scheduled Song-mode loop boundary
+ * transition (`[loopStartStep, loopEndStep)` wrap from `loopEndStep` back to
+ * `loopStartStep`).
+ *
+ * `wrapId` is stable across `onSongLoopWrapScheduled` and its terminal event
+ * (`onSongLoopBoundary` OR `onSongLoopWrapCancelled`). `wrapAudioTime` is
+ * always the exact AudioContext timestamp of the loop boundary, distinct from
+ * the JS timer/callback invocation time.
+ */
+export interface SongLoopWrapEvent {
+  readonly wrapId: number;
+  readonly wrapAudioTime: number;
+  readonly loopStartStep: number;
+  readonly loopEndStep: number;
+  readonly fromTimelineStep: number;
+  readonly toTimelineStep: number;
+  readonly unwrappedStep: number;
+}
+
+export interface SongLoopWrapCancelledEvent extends SongLoopWrapEvent {
+  readonly reason: SongLoopWrapCancelReason;
+}
+
 export interface TransportCallbacks {
   onStep?: (step: number, bar: number, audioTime: number, absoluteStep?: number) => void;
   onStateChange?: (state: Readonly<TransportState>) => void;
   /** Fired once when Song Mode reaches the end of the arrangement. */
   onSongEnd?: () => void;
+  /** Emitted when a Song-mode loop wrap boundary is scheduled within lookahead. */
+  onSongLoopWrapScheduled?: (event: Readonly<SongLoopWrapEvent>) => void;
+  /** Emitted once `AudioContext.currentTime` reaches or crosses `wrapAudioTime`. */
+  onSongLoopBoundary?: (event: Readonly<SongLoopWrapEvent>) => void;
+  /** Emitted if a pending scheduled wrap is invalidated or replaced before boundary commitment. */
+  onSongLoopWrapCancelled?: (event: Readonly<SongLoopWrapCancelledEvent>) => void;
 }
 
 /**
@@ -133,6 +170,12 @@ export class AudioClockTransport {
   private firstStepRemainingFraction = 1;
   private preStartTimelineLagActive = false;
   private segments: ClockSegment[] = [];
+  private nextWrapId = 1;
+  private pendingSongLoopWraps: Array<{
+    event: SongLoopWrapEvent;
+    postWrapStepCommitted: boolean;
+  }> = [];
+  private lifecycleEpoch = 0;
 
   private state: TransportState = {
     bpm: 120,
@@ -212,6 +255,7 @@ export class AudioClockTransport {
     const nextStepSeconds = this.stepDurationSeconds;
 
     if (this.state.playing) {
+      const epoch = this.lifecycleEpoch;
       const now = this.context.currentTime;
       const hasCommittedFutureEvent = this.lastCommittedEventTime > now + TIME_EPSILON;
       const firstStepNotDispatched = this.firstStepPending && previousNextEventTime > now + TIME_EPSILON;
@@ -253,6 +297,9 @@ export class AudioClockTransport {
         this.segmentStepOffset = 0;
       }
 
+      this.reconcileUncommittedWrapsForTempoChange(epoch, nextStepSeconds);
+      if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
+
       this.updatePositionFromClock();
     } else {
       this.applyTimelinePositionFields(this.state.timelineSteps);
@@ -283,6 +330,7 @@ export class AudioClockTransport {
     }
     if (this.state.playing) {
       this.updatePositionFromClock();
+      const epoch = this.lifecycleEpoch;
       this.state.mode = mode;
       const now = this.context.currentTime;
       const boundaryTime = Math.max(
@@ -290,16 +338,8 @@ export class AudioClockTransport {
         this.lastCommittedEventTime,
         this.firstStepPending ? this.nextEventTime : -Infinity,
       );
-      const atBoundary = this.evaluateClockAt(boundaryTime);
-      this.replaceSegmentsFromBoundary(boundaryTime, {
-        audioStartSeconds: boundaryTime,
-        bpm: this.state.bpm,
-        stepDurationSeconds: this.stepDurationSeconds,
-        timelineStartStep: atBoundary.timelineSteps,
-        unwrappedStartStep: atBoundary.unwrappedSteps,
-        elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
-        songLoop: this.resolveActiveSongLoop(),
-      });
+      this.reconcileLoopChangeBoundary('mode-change', epoch, boundaryTime);
+      if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
       this.updatePositionFromClock();
     } else {
       this.state.mode = mode;
@@ -320,6 +360,7 @@ export class AudioClockTransport {
 
     if (this.state.playing) {
       this.updatePositionFromClock();
+      const epoch = this.lifecycleEpoch;
       this.songLoop = next;
       const now = this.context.currentTime;
       const boundaryTime = Math.max(
@@ -327,16 +368,8 @@ export class AudioClockTransport {
         this.lastCommittedEventTime,
         this.firstStepPending ? this.nextEventTime : -Infinity,
       );
-      const atBoundary = this.evaluateClockAt(boundaryTime);
-      this.replaceSegmentsFromBoundary(boundaryTime, {
-        audioStartSeconds: boundaryTime,
-        bpm: this.state.bpm,
-        stepDurationSeconds: this.stepDurationSeconds,
-        timelineStartStep: atBoundary.timelineSteps,
-        unwrappedStartStep: atBoundary.unwrappedSteps,
-        elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
-        songLoop: this.resolveActiveSongLoop(),
-      });
+      this.reconcileLoopChangeBoundary('loop-change', epoch, boundaryTime);
+      if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
       this.updatePositionFromClock();
     } else {
       this.songLoop = next;
@@ -387,6 +420,7 @@ export class AudioClockTransport {
 
   start(): void {
     if (this.state.playing) return;
+    this.lifecycleEpoch += 1;
     const now = this.context.currentTime;
     const stepDurationSeconds = this.stepDurationSeconds;
     const firstStepAudioTime = now + this.startLeadSeconds;
@@ -409,6 +443,7 @@ export class AudioClockTransport {
     const fracSteps = Math.max(0, startTimelineSteps - startFloorStep);
 
     this.inTakeSession = true;
+    this.pendingSongLoopWraps = [];
     this.segments = [{
       audioStartSeconds: firstStepAudioTime,
       bpm: this.state.bpm,
@@ -431,6 +466,7 @@ export class AudioClockTransport {
 
     this.state.playing = true;
     this.schedule();
+    if (!this.state.playing) return;
     this.emitState();
   }
 
@@ -444,11 +480,13 @@ export class AudioClockTransport {
 
   stop(resetPosition = true): void {
     this.updatePositionFromClock();
+    this.lifecycleEpoch += 1;
     this.state.playing = false;
     if (this.timerId !== null) {
       window.clearTimeout(this.timerId);
       this.timerId = null;
     }
+    this.cancelAllPendingSongLoopWraps('stop');
     this.segments = [];
     this.firstStepPending = false;
     this.preStartTimelineLagActive = false;
@@ -485,7 +523,14 @@ export class AudioClockTransport {
 
     if (this.state.playing) {
       const now = this.context.currentTime;
+      this.flushReachedSongLoopBoundaries(now);
+      if (!this.state.playing) return;
+
+      const epoch = ++this.lifecycleEpoch;
       const beforeSeek = this.evaluateClockAt(now);
+      this.cancelAllPendingSongLoopWraps('seek');
+      if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
+
       const firstPostSeekTime = now + 0.005;
       const preservedUnwrapped = beforeSeek.unwrappedSteps;
       const preservedElapsed = beforeSeek.elapsedAudioSeconds;
@@ -556,6 +601,29 @@ export class AudioClockTransport {
   private replaceSegmentsFromBoundary(boundaryTime: number, replacement: ClockSegment): void {
     this.segments = this.segments.filter(seg => seg.audioStartSeconds < boundaryTime - TIME_EPSILON);
     this.segments.push(replacement);
+    this.compactSegments(this.context.currentTime);
+  }
+
+  /**
+   * Bounds `ClockSegment[]` history while retaining:
+   *   1. The single latest segment needed to evaluate `min(currentTime, nextEventTime)`
+   *      (or segment `0` while pre-start lead lag is active).
+   *   2. Any future segments still needed for already committed lookahead events.
+   */
+  private compactSegments(referenceTime: number): void {
+    if (this.segments.length <= 1 || this.preStartTimelineLagActive) return;
+    const retentionTime = Math.min(referenceTime, this.nextEventTime);
+    let keepIndex = 0;
+    for (let i = 0; i < this.segments.length; i += 1) {
+      if (this.segments[i].audioStartSeconds <= retentionTime + TIME_EPSILON) {
+        keepIndex = i;
+      } else {
+        break;
+      }
+    }
+    if (keepIndex > 0) {
+      this.segments = this.segments.slice(keepIndex);
+    }
   }
 
   private segmentGoverningBoundary(audioTime: number): ClockSegment | null {
@@ -568,6 +636,164 @@ export class AudioClockTransport {
       }
     }
     return selected ?? (this.segments[0] ?? null);
+  }
+
+  private scheduleSongLoopWrap(params: {
+    wrapAudioTime: number;
+    loop: SongLoopRange;
+    fromTimelineStep: number;
+    toTimelineStep: number;
+    unwrappedStep: number;
+  }): SongLoopWrapEvent {
+    const event: SongLoopWrapEvent = Object.freeze({
+      wrapId: this.nextWrapId++,
+      wrapAudioTime: params.wrapAudioTime,
+      loopStartStep: params.loop.startStep,
+      loopEndStep: params.loop.endStep,
+      fromTimelineStep: params.fromTimelineStep,
+      toTimelineStep: params.toTimelineStep,
+      unwrappedStep: params.unwrappedStep,
+    });
+    this.pendingSongLoopWraps.push({ event, postWrapStepCommitted: false });
+    this.callbacks.onSongLoopWrapScheduled?.(event);
+    return event;
+  }
+
+  private markPostWrapStepCommitted(eventTime: number, unwrappedStep: number): void {
+    for (const entry of this.pendingSongLoopWraps) {
+      if (
+        !entry.postWrapStepCommitted
+        && entry.event.unwrappedStep === unwrappedStep
+        && entry.event.wrapAudioTime <= eventTime + TIME_EPSILON
+      ) {
+        entry.postWrapStepCommitted = true;
+      }
+    }
+  }
+
+  private flushReachedSongLoopBoundaries(audioTime: number): void {
+    const epoch = this.lifecycleEpoch;
+    while (
+      this.state.playing
+      && this.lifecycleEpoch === epoch
+      && this.pendingSongLoopWraps.length > 0
+      && this.pendingSongLoopWraps[0].event.wrapAudioTime <= audioTime + TIME_EPSILON
+    ) {
+      const reached = this.pendingSongLoopWraps.shift()!;
+      this.callbacks.onSongLoopBoundary?.(reached.event);
+    }
+  }
+
+  private cancelAllPendingSongLoopWraps(reason: SongLoopWrapCancelReason): void {
+    if (this.pendingSongLoopWraps.length === 0) return;
+    const cancelled = this.pendingSongLoopWraps.splice(0);
+    for (const entry of cancelled) {
+      this.callbacks.onSongLoopWrapCancelled?.(Object.freeze({ ...entry.event, reason }));
+    }
+  }
+
+  private popUncommittedPendingSongLoopWrap(): SongLoopWrapEvent | null {
+    const tail = this.pendingSongLoopWraps[this.pendingSongLoopWraps.length - 1];
+    if (!tail || tail.postWrapStepCommitted) return null;
+    if (tail.event.wrapAudioTime <= this.lastCommittedEventTime + TIME_EPSILON) return null;
+    this.pendingSongLoopWraps.pop();
+    return tail.event;
+  }
+
+  private reconcileLoopChangeBoundary(
+    reason: 'loop-change' | 'mode-change',
+    epoch: number,
+    boundaryTime: number,
+  ): void {
+    const nextActiveLoop = this.resolveActiveSongLoop();
+    const uncommitted = this.popUncommittedPendingSongLoopWrap();
+    if (uncommitted) {
+      this.callbacks.onSongLoopWrapCancelled?.(Object.freeze({ ...uncommitted, reason }));
+      if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
+
+      const atBoundary = this.evaluateClockAt(boundaryTime);
+      this.replaceSegmentsFromBoundary(boundaryTime, {
+        audioStartSeconds: boundaryTime,
+        bpm: this.state.bpm,
+        stepDurationSeconds: this.stepDurationSeconds,
+        timelineStartStep: atBoundary.timelineSteps,
+        unwrappedStartStep: atBoundary.unwrappedSteps,
+        elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
+        songLoop: nextActiveLoop,
+      });
+
+      if (nextActiveLoop !== null && uncommitted.fromTimelineStep >= nextActiveLoop.endStep) {
+        const wrapAudioTime = uncommitted.wrapAudioTime;
+        const atWrap = this.evaluateClockAt(wrapAudioTime);
+        this.nextTimelineStep = nextActiveLoop.startStep;
+        this.replaceSegmentsFromBoundary(wrapAudioTime, {
+          audioStartSeconds: wrapAudioTime,
+          bpm: this.state.bpm,
+          stepDurationSeconds: this.stepDurationSeconds,
+          timelineStartStep: nextActiveLoop.startStep,
+          unwrappedStartStep: uncommitted.unwrappedStep,
+          elapsedStartSeconds: atWrap.elapsedAudioSeconds,
+          songLoop: nextActiveLoop,
+        });
+        this.scheduleSongLoopWrap({
+          wrapAudioTime,
+          loop: nextActiveLoop,
+          fromTimelineStep: uncommitted.fromTimelineStep,
+          toTimelineStep: nextActiveLoop.startStep,
+          unwrappedStep: uncommitted.unwrappedStep,
+        });
+      } else {
+        this.nextTimelineStep = uncommitted.fromTimelineStep;
+      }
+      return;
+    }
+
+    const atBoundary = this.evaluateClockAt(boundaryTime);
+    this.replaceSegmentsFromBoundary(boundaryTime, {
+      audioStartSeconds: boundaryTime,
+      bpm: this.state.bpm,
+      stepDurationSeconds: this.stepDurationSeconds,
+      timelineStartStep: atBoundary.timelineSteps,
+      unwrappedStartStep: atBoundary.unwrappedSteps,
+      elapsedStartSeconds: atBoundary.elapsedAudioSeconds,
+      songLoop: nextActiveLoop,
+    });
+  }
+
+  private reconcileUncommittedWrapsForTempoChange(epoch: number, nextStepSeconds: number): void {
+    const tail = this.pendingSongLoopWraps[this.pendingSongLoopWraps.length - 1];
+    if (!tail || tail.postWrapStepCommitted) return;
+    if (tail.event.wrapAudioTime <= this.lastCommittedEventTime + TIME_EPSILON) return;
+
+    const updatedWrapTime = this.nextEventTime;
+    if (Math.abs(updatedWrapTime - tail.event.wrapAudioTime) <= TIME_EPSILON) return;
+
+    const cancelled = this.pendingSongLoopWraps.pop()!.event;
+    this.callbacks.onSongLoopWrapCancelled?.(Object.freeze({ ...cancelled, reason: 'tempo-change' }));
+    if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
+
+    const activeLoop = this.resolveActiveSongLoop();
+    const wrapLoop: SongLoopRange = activeLoop ?? Object.freeze({
+      startStep: cancelled.loopStartStep,
+      endStep: cancelled.loopEndStep,
+    });
+    const atWrap = this.evaluateClockAt(updatedWrapTime);
+    this.replaceSegmentsFromBoundary(updatedWrapTime, {
+      audioStartSeconds: updatedWrapTime,
+      bpm: this.state.bpm,
+      stepDurationSeconds: nextStepSeconds,
+      timelineStartStep: cancelled.toTimelineStep,
+      unwrappedStartStep: cancelled.unwrappedStep,
+      elapsedStartSeconds: atWrap.elapsedAudioSeconds,
+      songLoop: activeLoop,
+    });
+    this.scheduleSongLoopWrap({
+      wrapAudioTime: updatedWrapTime,
+      loop: wrapLoop,
+      fromTimelineStep: cancelled.fromTimelineStep,
+      toTimelineStep: cancelled.toTimelineStep,
+      unwrappedStep: cancelled.unwrappedStep,
+    });
   }
 
   private evaluateClockAt(audioTime: number): {
@@ -611,9 +837,13 @@ export class AudioClockTransport {
 
   private schedule = (): void => {
     if (!this.state.playing) return;
+    const epoch = this.lifecycleEpoch;
     const horizon = this.context.currentTime + this.lookAheadSeconds;
 
     while (this.nextEventTime <= horizon) {
+      this.flushReachedSongLoopBoundaries(this.context.currentTime);
+      if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
+
       const eventTime = this.nextEventTime;
       const preEmitSegment = this.segmentGoverningBoundary(eventTime);
       const preEmitLoop = preEmitSegment?.songLoop ?? null;
@@ -625,6 +855,7 @@ export class AudioClockTransport {
         && preEmitLoop !== null
         && this.nextTimelineStep >= preEmitLoop.endStep
       ) {
+        const fromTimelineStep = this.nextTimelineStep;
         const wrappedStep = preEmitLoop.startStep;
         this.nextTimelineStep = wrappedStep;
         const atBoundary = this.evaluateClockAt(eventTime);
@@ -640,6 +871,14 @@ export class AudioClockTransport {
         this.firstStepPending = false;
         this.segmentEventAnchorTime = eventTime;
         this.segmentStepOffset = 0;
+        this.scheduleSongLoopWrap({
+          wrapAudioTime: eventTime,
+          loop: preEmitLoop,
+          fromTimelineStep,
+          toTimelineStep: wrappedStep,
+          unwrappedStep: this.nextUnwrappedStep,
+        });
+        if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
       }
 
       const timelineStep = this.nextTimelineStep;
@@ -652,12 +891,14 @@ export class AudioClockTransport {
         return;
       }
 
+      this.markPostWrapStepCommitted(eventTime, unwrappedStep);
       this.callbacks.onStep?.(
         timelineStep % this.stepLoopLength,
         Math.floor(timelineStep / this.stepsPerBar) + 1,
         eventTime,
         unwrappedStep,
       );
+      if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
 
       this.lastCommittedEventTime = eventTime;
       this.lastCommittedUnwrappedStep = unwrappedStep;
@@ -696,6 +937,14 @@ export class AudioClockTransport {
         });
         this.segmentEventAnchorTime = upcomingEventTime;
         this.segmentStepOffset = 0;
+        this.scheduleSongLoopWrap({
+          wrapAudioTime: upcomingEventTime,
+          loop: activeLoop,
+          fromTimelineStep: advancedTimelineStep,
+          toTimelineStep: wrappedStart,
+          unwrappedStep: nextUnwrappedStep,
+        });
+        if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
       } else {
         this.nextTimelineStep = advancedTimelineStep;
         this.nextUnwrappedStep = nextUnwrappedStep;
@@ -704,6 +953,7 @@ export class AudioClockTransport {
     }
 
     this.updatePositionFromClock();
+    if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
     this.emitState();
     this.timerId = window.setTimeout(this.schedule, this.scheduleIntervalMs);
   };
@@ -719,11 +969,13 @@ export class AudioClockTransport {
     const endSteps = this.songEndSteps!;
     const endPositionSeconds = endSteps * this.stepDurationSeconds;
 
+    this.lifecycleEpoch += 1;
     this.state.playing = false;
     if (this.timerId !== null) {
       window.clearTimeout(this.timerId);
       this.timerId = null;
     }
+    this.cancelAllPendingSongLoopWraps('stop');
     this.segments = [];
     this.firstStepPending = false;
     this.preStartTimelineLagActive = false;
@@ -737,10 +989,14 @@ export class AudioClockTransport {
 
   private updatePositionFromClock(): void {
     if (!this.state.playing) return;
-    if (this.preStartTimelineLagActive && this.segments[0] && this.context.currentTime >= this.segments[0].audioStartSeconds) {
+    const now = this.context.currentTime;
+    if (this.preStartTimelineLagActive && this.segments[0] && now >= this.segments[0].audioStartSeconds) {
       this.preStartTimelineLagActive = false;
     }
-    const evaluated = this.evaluateClockAt(this.context.currentTime);
+    this.flushReachedSongLoopBoundaries(now);
+    if (!this.state.playing) return;
+    this.compactSegments(now);
+    const evaluated = this.evaluateClockAt(now);
     this.state.timelineSteps = evaluated.timelineSteps;
     this.state.unwrappedSteps = Math.max(this.state.unwrappedSteps, evaluated.unwrappedSteps);
     this.state.elapsedAudioSeconds = Math.max(this.state.elapsedAudioSeconds, evaluated.elapsedAudioSeconds);
