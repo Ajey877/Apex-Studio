@@ -492,7 +492,7 @@ describe('Phase 16B Stage 2 — pure seam planning and AudioParam state machine'
     assert.ok(SONG_LOOP_DEFERRED_PHRASE_COMP_NOTE.includes('scheduleCompClipSegments'));
   });
 
-  it('uses cancelAndHoldAtTime when supported and analytic WAE fallback without setTargetAtTime', () => {
+  it('uses analytic cancel + setValueAtTime anchor + linearRamp without setTargetAtTime or Blink cancelAndHoldAtTime curve-end jump', () => {
     const ops: Array<{ op: string; args: unknown[] }> = [];
     const chromiumLikeParam = {
       value: 1,
@@ -512,7 +512,9 @@ describe('Phase 16B Stage 2 — pure seam planning and AudioParam state machine'
       0.95,
     );
     const recovered = cancelSeamFadeToUnity(chromiumLikeParam, fadeOut, 1.005);
-    assert.equal(ops.some(o => o.op === 'cancelAndHoldAtTime'), true);
+    assert.equal(ops.some(o => o.op === 'cancelAndHoldAtTime'), false);
+    assert.equal(ops.some(o => o.op === 'cancelScheduledValues' && o.args[0] === 1.0), true);
+    assert.equal(ops.some(o => o.op === 'setValueAtTime' && o.args[1] === 1.005), true);
     assert.equal(ops.some(o => o.op === 'setTargetAtTime'), false);
     assert.equal(recovered.kind, 'linear');
     assert.ok(Math.abs(recovered.fromGain - Math.SQRT1_2) < 1e-6);
@@ -521,6 +523,7 @@ describe('Phase 16B Stage 2 — pure seam planning and AudioParam state machine'
     const nextFade = scheduleSeamFadeOut(chromiumLikeParam, recovered, 1.008, 0.004, 1.006);
     assert.equal(nextFade.kind, 'cos-out');
     assert.equal(nextFade.startTime, 1.008);
+    assert.equal(ops.some(o => o.op === 'cancelAndHoldAtTime'), false);
     assert.equal(ops.some(o => o.op === 'setTargetAtTime'), false);
   });
 });
@@ -990,64 +993,46 @@ describe('Phase 16B Stage 2 — all 10 production AudioEngine seam scenarios, of
     assert.doesNotThrow(() => engine.stop(), 'retireClipSourceInstance during active setValueCurveAtTime must not throw NotSupportedError');
   });
 
-  it('Case 12: same-timestamp cancelSeamFadeToUnity -> scheduleSeamFadeOut preserves Blink hold anchor without jumping to 1.0', () => {
-    // Model Chromium Blink AudioParamTimeline::CancelValuesAndHoldAtTime:
-    // - removes events with time >= cancelTime
-    // - only holds an event whose interval strictly crosses cancelTime (curveEnd > cancelTime),
-    //   meaning a duplicate cancelAndHoldAtTime(t) at the exact same timestamp wipes the hold event.
+  it('Case 12: same-timestamp and delayed cancelSeamFadeToUnity -> scheduleSeamFadeOut clear active curve and anchor gNow without Blink NotSupportedError', () => {
+    // Model strict W3C/Chromium AudioParam timeline overlap rules:
+    // - setValueAtTime / linearRampToValueAtTime inside an uncancelled setValueCurveAtTime throws NotSupportedError
+    // - cancelScheduledValues(startTime) removes the active curve before anchoring gNow at `now`.
     type BlinkEvent = { kind: 'setValue' | 'linearRamp' | 'curve'; time: number; duration?: number; value: number };
     const events: BlinkEvent[] = [];
+    const assertNoCurveOverlap = (time: number, duration = 0) => {
+      for (const ev of events) {
+        if (ev.kind !== 'curve') continue;
+        const cStart = ev.time;
+        const cEnd = ev.time + (ev.duration ?? 0);
+        if (duration > 0) {
+          if (time < cEnd && time + duration > cStart) {
+            throw new Error(`NotSupportedError: curve overlaps existing setValueCurveAtTime [${cStart}, ${cEnd}]`);
+          }
+        } else if (time >= cStart && time <= cEnd) {
+          throw new Error(`NotSupportedError: event at ${time} overlaps setValueCurveAtTime [${cStart}, ${cEnd}]`);
+        }
+      }
+    };
     const mockBlinkParam = {
       value: 1,
       setValueAtTime(value: number, time: number) {
+        assertNoCurveOverlap(time);
         events.push({ kind: 'setValue', time, value });
         return this;
       },
       linearRampToValueAtTime(value: number, time: number) {
+        assertNoCurveOverlap(time);
         events.push({ kind: 'linearRamp', time, value });
         return this;
       },
       setValueCurveAtTime(values: Float32Array, startTime: number, duration: number) {
+        assertNoCurveOverlap(startTime, duration);
         events.push({ kind: 'curve', time: startTime, duration, value: values[0] ?? 1 });
         return this;
       },
       cancelScheduledValues(cancelTime: number) {
         for (let i = events.length - 1; i >= 0; i -= 1) {
           if (events[i].time >= cancelTime) events.splice(i, 1);
-        }
-        return this;
-      },
-      cancelAndHoldAtTime(cancelTime: number) {
-        let activeCurve: BlinkEvent | null = null;
-        let activeLinearIdx = -1;
-        for (let i = 0; i < events.length; i += 1) {
-          const ev = events[i];
-          if (ev.kind === 'curve' && ev.time < cancelTime && ev.time + (ev.duration ?? 0) > cancelTime) {
-            activeCurve = ev;
-          }
-          if (ev.kind === 'linearRamp' && ev.time > cancelTime && activeLinearIdx === -1) {
-            const prev = events[i - 1];
-            if (prev && prev.time < cancelTime) {
-              activeLinearIdx = i;
-            }
-          }
-        }
-        let heldValue: number | null = null;
-        if (activeCurve) {
-          const u = (cancelTime - activeCurve.time) / (activeCurve.duration ?? 1);
-          activeCurve.duration = cancelTime - activeCurve.time;
-          heldValue = Math.cos(u * Math.PI * 0.5);
-        } else if (activeLinearIdx >= 1) {
-          const prev = events[activeLinearIdx - 1];
-          const next = events[activeLinearIdx];
-          const u = (cancelTime - prev.time) / Math.max(1e-9, next.time - prev.time);
-          heldValue = prev.value + (next.value - prev.value) * u;
-        }
-        for (let i = events.length - 1; i >= 0; i -= 1) {
-          if (events[i].time >= cancelTime) events.splice(i, 1);
-        }
-        if (heldValue !== null) {
-          events.push({ kind: 'setValue', time: cancelTime, value: heldValue });
         }
         return this;
       },
@@ -1061,7 +1046,7 @@ describe('Phase 16B Stage 2 — all 10 production AudioEngine seam scenarios, of
 
     assert.equal(reschedRamp.kind, 'cos-out');
     const holdAnchor = events.find(e => e.kind === 'setValue' && Math.abs(e.time - now) < 1e-9);
-    assert.ok(holdAnchor, 'Chromium hold anchor at `now` must survive immediate scheduleSeamFadeOut');
+    assert.ok(holdAnchor, 'analytic setValueAtTime anchor at `now` must survive immediate scheduleSeamFadeOut');
     assert.ok(holdAnchor.value < 0.70 && holdAnchor.value > 0.60, `hold value must match cos(0.535*pi/2), got ${holdAnchor.value}`);
     const newBridge = events.find(e => e.kind === 'linearRamp');
     assert.ok(newBridge && Math.abs(newBridge.time - (0.530 - 1e-5)) < 1e-9, 'new bridge linearRamp ends at fadeStart - 1e-5');
@@ -1075,7 +1060,7 @@ describe('Phase 16B Stage 2 — all 10 production AudioEngine seam scenarios, of
     const resched2 = scheduleSeamFadeOut(mockBlinkParam, rec2, 0.628, 0.010, 0.626);
     assert.equal(resched2.kind, 'cos-out');
     const heldLater = events.find(e => e.kind === 'setValue' && Math.abs(e.time - 0.626) < 1e-9);
-    assert.ok(heldLater && heldLater.value > 0.85 && heldLater.value < 0.95, `delayed cancelAndHoldAtTime holds mid-recovery at laterNow, got ${heldLater?.value}`);
+    assert.ok(heldLater && heldLater.value > 0.85 && heldLater.value < 0.95, `delayed anchor holds mid-recovery at laterNow, got ${heldLater?.value}`);
     assert.equal(events.filter(e => e.kind === 'linearRamp').length, 1, 'only new bridge linearRamp remains');
   });
 });

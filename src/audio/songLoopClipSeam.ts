@@ -13,10 +13,16 @@
  *   1. `web-audio-engine@0.13.4` latches the first `AudioBufferSourceNode.stop()`
  *      and ignores later calls; retirement must mute `seamGainNode` and disconnect
  *      the instance graph rather than relying on a replacement `stop()`.
- *   2. `web-audio-engine@0.13.4` lacks `AudioParam.cancelAndHoldAtTime()` and
- *      evaluates a subsequent `setValueCurveAtTime()` at negative index (`NaN`)
- *      unless a `setValueAtTime(1.0, anchorTime)` bridges the preceding curve or
- *      linear recovery ramp to the next `setValueCurveAtTime()`.
+ *   2. Chromium Blink's `AudioParam.cancelAndHoldAtTime(t)` during an active
+ *      `setValueCurveAtTime` at quantum boundary `t` leaves a trailing hold
+ *      marker from which a subsequent `linearRampToValueAtTime()` snaps immediately
+ *      to `1.0` instead of ramping from the held curve gain; and
+ *      `web-audio-engine@0.13.4` lacks `cancelAndHoldAtTime()` and evaluates a
+ *      subsequent `setValueCurveAtTime()` at negative index (`NaN`) unless a
+ *      `setValueAtTime(..., anchorTime)` precedes it. Therefore mid-fade recovery
+ *      always cancels from `activeRamp.startTime`, anchors the analytic gain via
+ *      `setValueAtTime(gNow, safeNow)`, and bridges to `1.0` via `linearRampToValueAtTime`
+ *      + `setValueAtTime(1.0, endTime)` consistently across Blink and Node.
  *   3. Every event scheduled after a curve or recovery ramp uses strict temporal
  *      separation (`>= curveEnd + 1e-5` / `<= nextCurveStart - 1e-5`) so Chromium
  *      Blink never throws `NotSupportedError` for overlapping `setValueCurveAtTime`.
@@ -190,10 +196,6 @@ function buildSinInCurve(): Float32Array<ArrayBuffer> {
   return curve as Float32Array<ArrayBuffer>;
 }
 
-type AudioParamWithOptionalCancelHold = AudioParam & {
-  cancelAndHoldAtTime?: (cancelTime: number) => AudioParam;
-};
-
 function cancelAudioParamFuture(param: AudioParam, time: number): void {
   if (typeof (param as Partial<AudioParam>).cancelScheduledValues === 'function') {
     param.cancelScheduledValues(time);
@@ -285,25 +287,11 @@ export function scheduleSeamFadeOut(
   ) {
     const safeNow = Math.max(0, now);
     const gNow = Math.max(0, Math.min(1, evaluateSeamGainAt(currentRamp, safeNow)));
-    const maybeHoldParam = param as AudioParamWithOptionalCancelHold;
-    if (typeof maybeHoldParam.cancelAndHoldAtTime === 'function') {
-      if (safeNow > currentRamp.startTime + 1e-9) {
-        maybeHoldParam.cancelAndHoldAtTime(safeNow);
-      } else {
-        // `cancelSeamFadeToUnity` already inserted the hold anchor at `currentRamp.startTime`
-        // (`=== safeNow`). Calling `cancelAndHoldAtTime(safeNow)` a second time at that exact
-        // timestamp deletes events `>= safeNow` in Chromium Blink (including the hold anchor),
-        // causing the new `linearRamp` to jump to `1.0`. Cancel only the prior ramp endpoint.
-        const priorRecoveryEnd = currentRamp.startTime + currentRamp.duration;
-        cancelAudioParamFuture(param, Math.max(safeNow + 1e-7, priorRecoveryEnd - 1e-7));
-      }
+    cancelAudioParamFuture(param, currentRamp.startTime);
+    if (typeof (param as Partial<AudioParam>).setValueAtTime === 'function') {
+      param.setValueAtTime(gNow, safeNow);
     } else {
-      cancelAudioParamFuture(param, currentRamp.startTime);
-      if (typeof (param as Partial<AudioParam>).setValueAtTime === 'function') {
-        param.setValueAtTime(gNow, safeNow);
-      } else {
-        param.value = gNow;
-      }
+      param.value = gNow;
     }
 
     if (fadeStart > safeNow + 2 * SONG_LOOP_SEAM_ANCHOR_EPSILON_SECONDS) {
@@ -372,16 +360,17 @@ export function scheduleSeamFadeOut(
 }
 
 /**
- * Cancels an outgoing seam fade safely across both Chromium Blink (`cancelAndHoldAtTime`)
- * and `web-audio-engine@0.13.4` (no `cancelAndHoldAtTime`).
+ * Cancels an outgoing seam fade safely across both Chromium Blink and
+ * `web-audio-engine@0.13.4` without `setTargetAtTime` or `cancelAndHoldAtTime`.
  *
  * - If the fade has not begun yet (`now <= activeRamp.startTime`), cancels from
  *   `activeRamp.startTime` without disturbing any still-running earlier fade-in.
- * - If `now` is inside the active curve or recovery ramp, preserves the exact
- *   instantaneous gain at `now` and linearly ramps back to `1.0` over `5 ms`
- *   (or up to `nextFadeStart - 1e-5` if an immediate reschedule follows),
- *   anchoring `1.0` at `recEnd` so a subsequent `setValueCurveAtTime` cannot
- *   produce `NaN` in `web-audio-engine`.
+ * - If `now` is inside the active curve or recovery ramp, cancels from
+ *   `activeRamp.startTime` (clearing the active curve before scheduling any new
+ *   scalar anchor), anchors the exact analytic gain at `safeNow` with
+ *   `setValueAtTime(gNow, safeNow)`, and linearly ramps back to `1.0` over `5 ms`
+ *   (or up to `nextFadeStart - 1e-5`), anchoring `1.0` at `recEnd` so both Blink
+ *   `LinearRampToValue` and `web-audio-engine` `setValueCurveAtTime` start cleanly.
  */
 export function cancelSeamFadeToUnity(
   param: AudioParam,
@@ -398,18 +387,11 @@ export function cancelSeamFadeToUnity(
 
   if (safeNow <= activeRamp.startTime + 1e-9) {
     cancelAudioParamFuture(param, activeRamp.startTime);
-    if (activeRamp.kind === 'cos-out') {
-      // If no prior curve is active at `now`, explicitly reinforce unity at `activeRamp.startTime`?
-      // An earlier `sin-in` already anchored `1.0` at `sinEnd + 1e-5`, and initial `seamGain`
-      // anchored `1.0` at `startAudioTime`. Only if `safeNow >= activeRamp.startTime` do we anchor.
-      return STEADY_UNITY_SEAM_RAMP;
-    }
     return STEADY_UNITY_SEAM_RAMP;
   }
 
   if (safeNow >= rampEnd - 1e-9) {
-    // Ramp has already completed by `now`. Ensure unity if it was a finished fade-out
-    // only when cancelling a boundary that hasn't fired yet (unlikely, defensive).
+    // Ramp has already completed by `now`.
     if (activeRamp.toGain >= 1 - 1e-6) {
       return STEADY_UNITY_SEAM_RAMP;
     }
@@ -421,27 +403,9 @@ export function cancelSeamFadeToUnity(
     ? Math.min(targetRecoveryEnd, nextFadeStart - SONG_LOOP_SEAM_ANCHOR_EPSILON_SECONDS)
     : targetRecoveryEnd;
 
-  const maybeHoldParam = param as AudioParamWithOptionalCancelHold;
-  if (typeof maybeHoldParam.cancelAndHoldAtTime === 'function') {
-    maybeHoldParam.cancelAndHoldAtTime(safeNow);
-    if (clampedRecoveryEnd > safeNow + SONG_LOOP_SEAM_ANCHOR_EPSILON_SECONDS) {
-      if (typeof (param as Partial<AudioParam>).linearRampToValueAtTime === 'function') {
-        param.linearRampToValueAtTime(1, clampedRecoveryEnd);
-      }
-      return {
-        kind: 'linear',
-        startTime: safeNow,
-        duration: clampedRecoveryEnd - safeNow,
-        fromGain: gNow,
-        toGain: 1,
-      };
-    }
-    return { kind: 'steady', value: gNow };
-  }
-
-  // `web-audio-engine@0.13.4` fallback: cancel using `activeRamp.startTime`
-  // (strictly `< safeNow`), anchor the analytic gain at `safeNow`, ramp linearly
-  // to unity, and bridge with an explicit `setValueAtTime(1, recEnd)` anchor.
+  // Cancel from `activeRamp.startTime` so no `setValueCurveAtTime` overlaps
+  // `safeNow` (`NotSupportedError` in Blink) and place an explicit `setValueAtTime`
+  // anchor at `safeNow` (avoids Blink's `cancelAndHoldAtTime` curve-end `1.0` snap).
   cancelAudioParamFuture(param, activeRamp.startTime);
   if (typeof (param as Partial<AudioParam>).setValueAtTime === 'function') {
     param.setValueAtTime(gNow, safeNow);

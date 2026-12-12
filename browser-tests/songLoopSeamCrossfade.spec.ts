@@ -13,9 +13,9 @@ const APP_URL = 'http://localhost:3000';
  *   2. Silent-target pre-boundary fade-outs (`[W - F, W]`) silence completely at `W`
  *      with zero post-retirement PCM leakage.
  *   3. Pre-commit wrap cancellation immediately retires future incoming sources (zero
- *      future-cancel leakage), and Chromium's `AudioParam.cancelAndHoldAtTime` mid-fade
- *      recovery + consecutive reschedule executes with zero `NotSupportedError`,
- *      zero `InvalidStateError`, and zero `NaN` / zero-drop clicks.
+ *      future-cancel leakage), and Chromium Web Audio mid-fade recovery + consecutive
+ *      reschedule executes with zero `NotSupportedError`, zero `InvalidStateError`,
+ *      and zero `NaN` / zero-drop clicks.
  *   4. High-rate 1-step loop wrapping at `300 BPM` + `compRegions` at `loopStart`
  *      maintains `connectedInstances <= (2 + K_max) * audibleClipCount`.
  */
@@ -250,7 +250,7 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
     expect(res.postMetrics.retiringInstances).toBe(0);
   });
 
-  test('pre-commit cancel leaves zero future leakage, and Chromium cancelAndHoldAtTime mid-fade recovery + reschedule succeeds cleanly', async ({ page }) => {
+  test('pre-commit cancel leaves zero future leakage, and Chromium mid-fade recovery + reschedule succeeds cleanly', async ({ page }) => {
     test.setTimeout(120_000);
     const guard = await installSeamPage(page);
 
@@ -408,11 +408,11 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
         }
       }
 
-      // 2) Live Chromium cancelAndHoldAtTime mid-fade cancellation + immediate reschedule on production graph.
+      // 2) Chromium mid-fade cancellation + immediate reschedule on production graph.
       // Driven via real Chromium OfflineAudioContext.suspend(boundary - 5 ms) against a production
-      // AudioEngine (isOfflineRendering === false) so Chromium's Blink AudioParam.cancelAndHoldAtTime,
-      // linearRampToValueAtTime, and setValueCurveAtTime execute deterministically mid-fade without
-      // 10 ms real-time VM audio-buffer IPC drift.
+      // AudioEngine (isOfflineRendering === false) so Chromium's Blink AudioParam cancelScheduledValues,
+      // setValueAtTime, linearRampToValueAtTime, and setValueCurveAtTime execute deterministically
+      // mid-fade without real-time VM audio-buffer IPC drift.
       let midFadeResult = { capturedMidFade: false, hasNaN: false, minAbs: 0, maxStep: 0, rampKindAfterResched: '', incomingRampKind: '' };
       {
         // @ts-ignore — Vite serves TS modules directly in browser tests.
