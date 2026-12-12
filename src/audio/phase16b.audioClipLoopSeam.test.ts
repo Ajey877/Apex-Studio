@@ -8,9 +8,10 @@
  *      Phase 10A `compRegions` (boundary-aligned & deferred mid-group boundary),
  *      live edits (`mute`, lane mute, channel mute, delete, `setBpm`, loop cancel/resize).
  *   3. Real `web-audio-engine@0.13.4` (`RenderingAudioContext`) PCM validation driving
- *      production `AudioEngine` across all 6 PCM cases (including anti-attenuation checks,
- *      mid-fade WAE recovery without `cancelAndHoldAtTime`, consecutive rescheduling during
- *      recovery, and multi-wrap chained curves with zero `NaN`).
+ *      production `AudioEngine` across the 6-scenario PCM matrix (uncorrelated, correlated
+ *      same-polarity, phase-inverted cancellation, multi-lane independent fades, 2-outgoing ->
+ *      1-incoming same-lane crossfade, wrap cancel/reschedule & mid-fade recovery) plus
+ *      pre-commit wrap cancellation PCM leakage verification.
  *   4. Bounded node retention under `>= 200` wraps, 1-step loops at `300 BPM` / `999 BPM`,
  *      repeated cancellations, and `>= 150 ms` scheduler stalls.
  */
@@ -277,13 +278,15 @@ function instancesForClip(internals: EngineInternals, clipId: string): SongLoopC
 }
 
 /**
- * Computes sample-level diagnostics over `[fromSec, toSec]` on exported stereo PCM.
+ * Computes sample-level diagnostics over `[fromSec, toSec]` on exported stereo PCM,
+ * optionally isolating a single channel (`0` = Left, `1` = Right, `'stereo'` = max/L+R).
  */
-function analyzePcmWindow(
+function analyzeChannelWindow(
   channelData: Float32Array[],
   sampleRate: number,
   fromSec: number,
   toSec: number,
+  channel: 0 | 1 | 'stereo' = 'stereo',
 ) {
   const left = channelData[0];
   const right = channelData[1] ?? left;
@@ -305,27 +308,110 @@ function analyzePcmWindow(
       hasNaN = true;
       continue;
     }
-    const mag = Math.max(Math.abs(sL), Math.abs(sR));
-    if (sL < minSample) minSample = sL;
-    if (sL > maxSample) maxSample = sL;
+    const primary = channel === 1 ? sR : sL;
+    const mag = channel === 'stereo' ? Math.max(Math.abs(sL), Math.abs(sR)) : Math.abs(primary);
+    if (primary < minSample) minSample = primary;
+    if (primary > maxSample) maxSample = primary;
     if (mag < minAbs) minAbs = mag;
     if (mag > maxAbs) maxAbs = mag;
-    sumSq += sL * sL;
+    sumSq += primary * primary;
     count += 1;
     if (i > start && Number.isFinite(left[i - 1]) && Number.isFinite(right[i - 1])) {
-      maxStep = Math.max(maxStep, Math.abs(sL - left[i - 1]), Math.abs(sR - right[i - 1]));
+      const step = channel === 'stereo'
+        ? Math.max(Math.abs(sL - left[i - 1]), Math.abs(sR - right[i - 1]))
+        : Math.abs(primary - (channel === 1 ? right[i - 1] : left[i - 1]));
+      maxStep = Math.max(maxStep, step);
     }
   }
+  const meanSquare = count > 0 ? sumSq / count : 0;
   return {
     hasNaN,
     minSample,
     maxSample,
-    minAbs,
+    minAbs: count > 0 ? minAbs : 0,
     maxAbs,
-    rms: count > 0 ? Math.sqrt(sumSq / count) : 0,
+    meanSquare,
+    rms: Math.sqrt(meanSquare),
     maxStep,
     frames: count,
   };
+}
+
+function analyzePcmWindow(
+  channelData: Float32Array[],
+  sampleRate: number,
+  fromSec: number,
+  toSec: number,
+) {
+  return analyzeChannelWindow(channelData, sampleRate, fromSec, toSec, 'stereo');
+}
+
+/**
+ * Coherent quadrature tone-amplitude estimator `(2 / N) * |sum x[n] e^{-j 2 pi f n / sr}|`
+ * for verifying individual lane/clip contributions in summed real rendered PCM.
+ */
+function measureToneAmplitude(
+  samples: Float32Array,
+  sampleRate: number,
+  freqHz: number,
+  fromSec: number,
+  toSec: number,
+): number {
+  const start = Math.max(0, Math.floor(fromSec * sampleRate));
+  const end = Math.min(samples.length, Math.floor(toSec * sampleRate));
+  const n = end - start;
+  if (n <= 0) return 0;
+  let re = 0;
+  let im = 0;
+  for (let i = start; i < end; i += 1) {
+    const phase = (2 * Math.PI * freqHz * i) / sampleRate;
+    re += samples[i] * Math.cos(phase);
+    im += samples[i] * Math.sin(phase);
+  }
+  return (2 / n) * Math.hypot(re, im);
+}
+
+function computePearsonCorrelation(a: Float32Array, b: Float32Array, length: number): number {
+  let sumA = 0;
+  let sumB = 0;
+  for (let i = 0; i < length; i += 1) {
+    sumA += a[i];
+    sumB += b[i];
+  }
+  const meanA = sumA / length;
+  const meanB = sumB / length;
+  let num = 0;
+  let denA = 0;
+  let denB = 0;
+  for (let i = 0; i < length; i += 1) {
+    const da = a[i] - meanA;
+    const db = b[i] - meanB;
+    num += da * db;
+    denA += da * da;
+    denB += db * db;
+  }
+  const denom = Math.sqrt(denA * denB);
+  return denom > 0 ? num / denom : 0;
+}
+
+function makeDeterministicNoise(seed: number, length: number, targetRms: number): Float32Array {
+  let state = seed >>> 0;
+  const out = new Float32Array(length);
+  let mean = 0;
+  for (let i = 0; i < length; i += 1) {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    out[i] = (state / 0xffffffff) * 2 - 1;
+    mean += out[i];
+  }
+  mean /= length;
+  let sq = 0;
+  for (let i = 0; i < length; i += 1) {
+    out[i] -= mean;
+    sq += out[i] * out[i];
+  }
+  const scale = targetRms / Math.sqrt(sq / length);
+  for (let i = 0; i < length; i += 1) out[i] *= scale;
+  return out;
 }
 
 const activeEnvs: TestEnvironmentGuard[] = [];
@@ -856,78 +942,423 @@ describe('Phase 16B Stage 2 — all 10 production AudioEngine seam scenarios, of
   });
 });
 
-describe('Phase 16B Stage 2 — all 6 real PCM checks via web-audio-engine@0.13.4', () => {
-  it('PCM Cases 1, 2 & 6: crossfade anti-attenuation, boundary continuity, and chained multi-wrap curves without NaN', () => {
-    const { engine, internals, ctx, makeBuffer, env } = setup(48000);
-    // Constant +0.5 stereo buffer cleanly reveals ANY unwanted amplitude dip (< 0.48), NaN, or zero-drop.
-    engine.setSampleBuffer('dc', makeBuffer(20, () => 0.5));
-    engine.setBpm(240); // 1 step = 0.0625s, 4 steps = 0.25s
+describe('Phase 16B Stage 2 — real PCM verification matrix via web-audio-engine@0.13.4', () => {
+  it('PCM Case 1: uncorrelated outgoing and incoming material preserves equal-power RMS without dip or overshoot', () => {
+    // 1a) Strict quadrature orthogonal outgoing (`cos`) and incoming (`sin`) at 1000 Hz
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      const buf = makeBuffer(2.0, i => {
+        const t = i / 48000;
+        // Loop [0, 0.5) => W1 = 0.50s, W2 = 1.00s.
+        // At W2 = 1.00s: Pass 2 incoming reads [0, 0.01) (`sin`), Pass 1 outgoing reads [0.50, 0.51) (`cos`).
+        return t < 0.25
+          ? 0.25 * Math.sin(2 * Math.PI * 1000 * t)
+          : 0.25 * Math.cos(2 * Math.PI * 1000 * t);
+      });
+      const fadeSamples = Math.round(0.010 * 48000);
+      const corr = computePearsonCorrelation(
+        buf.getChannelData(0).subarray(0, fadeSamples),
+        buf.getChannelData(0).subarray(Math.round(0.50 * 48000), Math.round(0.50 * 48000) + fadeSamples),
+        fadeSamples,
+      );
+      assert.ok(Math.abs(corr) < 0.01, `quadrature pair must be uncorrelated: corr=${corr}`);
 
-    engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // 4 steps = 0.25s at 240 BPM
-    const crossClip = makeAudioClip({ id: 'pcm-cross', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'dc' });
+      engine.setSampleBuffer('uncorr-quad', buf);
+      engine.setBpm(240); // 1 bar = 1.0s
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W1=0.50s, W2=1.00s
+      const clip = makeAudioClip({ id: 'pcm-u-quad', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'uncorr-quad' });
+      engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 1.15, 0.015);
+      const { channelData } = ctx.exportAsAudioData!();
 
-    engine.play([], [crossClip], 'song', undefined, defaultMixerTracks());
-    const origin = internals.transport!.clockOrigin;
-    // Render 6 consecutive wraps (`6 * 0.25s = 1.50s` + tail).
-    // NOTE: In web-audio-engine@0.13.4, Pass 0 (triggerCurrentStep) hits WAE's documented
-    // `setValueAtTime(1, t2)` hold skip on `clipGainNode` (`warpTimeStretchCommit.test.ts:402`);
-    // seam-scheduled Pass 1..6 bypass the 2 ms micro-fade-in (`fadeInHandledBySeam`) and render at
-    // full 0.500 unity in WAE, proving true chained `sin-in -> 1.0 bridge -> cos-out` across w = 2..5!
-    advanceEngineClock(internals, env, origin + 1.60, 0.015);
-    const { channelData } = ctx.exportAsAudioData!();
+      const pre = analyzePcmWindow(channelData, 48000, origin + 0.85, origin + 0.99);
+      const fade = analyzePcmWindow(channelData, 48000, origin + 1.00, origin + 1.010);
+      const post = analyzePcmWindow(channelData, 48000, origin + 1.02, origin + 1.12);
 
-    for (let w = 2; w <= 5; w += 1) {
-      const boundary = origin + w * 0.25;
-      const seamWindow = analyzePcmWindow(channelData, 48000, boundary - 0.005, boundary + 0.015);
-      assert.equal(seamWindow.hasNaN, false, `wrap ${w} produced no NaN`);
-      assert.ok(seamWindow.minAbs >= 0.48, `anti-attenuation failed at wrap ${w}: minAbs=${seamWindow.minAbs}`);
-      assert.ok(seamWindow.maxAbs <= 0.75, `unexpected amplitude overshoot at wrap ${w}: maxAbs=${seamWindow.maxAbs}`);
-      assert.ok(seamWindow.maxStep < 0.02, `discontinuity at wrap ${w}: maxStep=${seamWindow.maxStep}`);
+      assert.equal(fade.hasNaN, false);
+      assert.ok(Math.abs(pre.rms - 0.1768) < 0.002);
+      assert.ok(Math.abs(post.rms - 0.1768) < 0.002);
+      const rmsRatio = fade.rms / pre.rms;
+      const energyRatio = fade.meanSquare / pre.meanSquare;
+      console.log(`[PCM Case 1a Uncorrelated quadrature] corr=${corr.toFixed(4)}, preRms=${pre.rms.toFixed(4)}, fadeRms=${fade.rms.toFixed(4)}, ratio=${rmsRatio.toFixed(4)}, energyRatio=${energyRatio.toFixed(4)}, maxAbs=${fade.maxAbs.toFixed(4)}, maxStep=${fade.maxStep.toFixed(4)}`);
+      assert.ok(Math.abs(rmsRatio - 1.0) < 0.02, `expected constant-power RMS ratio ~1.0, got ${rmsRatio}`);
+      assert.ok(fade.maxAbs <= 0.255, `uncorrelated envelope should not overshoot +3dB peak: maxAbs=${fade.maxAbs}`);
+      assert.ok(fade.maxStep < 0.04, `smooth seam step: maxStep=${fade.maxStep}`);
+    }
+
+    // 1b) Deterministic broadband uncorrelated PRNG material (`seed 1337` vs `seed 7331`)
+    {
+      const { engine, internals, ctx, env } = setup(48000);
+      const sr = 48000;
+      const nIn = makeDeterministicNoise(1337, Math.round(0.25 * sr), 0.20);
+      const nOut = makeDeterministicNoise(7331, Math.round(0.45 * sr), 0.20);
+      const fadeSamples = Math.round(0.010 * sr);
+      const corr = computePearsonCorrelation(
+        nIn.subarray(0, fadeSamples),
+        nOut.subarray(Math.round(0.25 * sr), Math.round(0.25 * sr) + fadeSamples),
+        fadeSamples,
+      );
+      assert.ok(Math.abs(corr) < 0.10, `broadband noise buffers must have low correlation: corr=${corr}`);
+
+      const buf = ctx.createBuffer(2, 2 * sr, sr);
+      for (let ch = 0; ch < 2; ch += 1) {
+        buf.getChannelData(ch).set(nIn, 0);
+        buf.getChannelData(ch).set(nOut, nIn.length);
+      }
+      engine.setSampleBuffer('uncorr-noise', buf);
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 });
+      const clip = makeAudioClip({ id: 'pcm-u-noise', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'uncorr-noise' });
+      engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 1.15, 0.015);
+      const { channelData } = ctx.exportAsAudioData!();
+
+      const pre = analyzePcmWindow(channelData, sr, origin + 0.85, origin + 0.99);
+      const fade = analyzePcmWindow(channelData, sr, origin + 1.00, origin + 1.010);
+      const post = analyzePcmWindow(channelData, sr, origin + 1.02, origin + 1.12);
+      const rmsRatio = fade.rms / pre.rms;
+      console.log(`[PCM Case 1b Uncorrelated noise] corr=${corr.toFixed(4)}, preRms=${pre.rms.toFixed(4)}, fadeRms=${fade.rms.toFixed(4)}, postRms=${post.rms.toFixed(4)}, ratio=${rmsRatio.toFixed(4)}, maxAbs=${fade.maxAbs.toFixed(4)}`);
+      assert.equal(fade.hasNaN, false);
+      assert.ok(Math.abs(pre.rms - 0.20) < 0.005);
+      assert.ok(Math.abs(post.rms - 0.20) < 0.005);
+      assert.ok(rmsRatio > 0.90 && rmsRatio < 1.10, `uncorrelated noise maintained equal power: ratio=${rmsRatio}`);
     }
   });
 
-  it('PCM Case 3: adjacent clip ending cleanly at W preserves amplitude and silent-target lane fades smoothly to zero at W', () => {
-    const { engine, internals, ctx, makeBuffer, env } = setup(48000);
-    engine.setSampleBuffer('dc-adj', makeBuffer(10, () => 0.5));
-    engine.setBpm(240); // 1 bar = 1.0s, 0.25 bar = 0.25s
-    engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1 = 0.25s, W2 = 0.50s
-    const clip = makeAudioClip({ id: 'pcm-silent', trackIndex: 0, startBar: 0, lengthBars: 2, audioBufferId: 'dc-adj' });
+  it('PCM Case 2: correlated, same-polarity material exhibits constructive equal-power sum across single and chained multi-wrap seams', () => {
+    // 2a) Phase-aligned 400 Hz same-polarity sine across W2 = 1.00s
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      const buf = makeBuffer(2.0, i => 0.25 * Math.sin((2 * Math.PI * 400 * i) / 48000));
+      const fadeSamples = Math.round(0.010 * 48000);
+      const corr = computePearsonCorrelation(
+        buf.getChannelData(0).subarray(0, fadeSamples),
+        buf.getChannelData(0).subarray(Math.round(0.50 * 48000), Math.round(0.50 * 48000) + fadeSamples),
+        fadeSamples,
+      );
+      assert.ok(corr > 0.999, `same-polarity sine must have corr ~ +1: corr=${corr}`);
 
-    engine.play([], [clip], 'song', undefined, defaultMixerTracks());
-    const origin = internals.transport!.clockOrigin;
-    // Enter Pass 1 at W1 = 0.25s (Pass 1 holds full 0.500 in WAE), then move clip startBar past loopStart
-    // so W2 = 0.50s becomes a true silent-target seam (`Pass 1` fades out [0.490, 0.500]!).
-    advanceEngineClock(internals, env, origin + 0.28, 0.01);
-    engine.synchronizePlaybackState({ clips: [{ ...clip, startBar: 0.1 }] });
-    advanceEngineClock(internals, env, origin + 0.55, 0.01);
-    const { channelData } = ctx.exportAsAudioData!();
+      engine.setSampleBuffer('corr-same', buf);
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W1=0.50s, W2=1.00s
+      const clip = makeAudioClip({ id: 'pcm-corr-same', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'corr-same' });
+      engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 1.15, 0.015);
+      const { channelData } = ctx.exportAsAudioData!();
 
-    const preFade = analyzePcmWindow(channelData, 48000, origin + 0.30, origin + 0.48);
-    const fadeOut = analyzePcmWindow(channelData, 48000, origin + 0.490, origin + 0.500);
-    const postBoundary = analyzePcmWindow(channelData, 48000, origin + 0.502, origin + 0.54);
+      const pre = analyzePcmWindow(channelData, 48000, origin + 0.85, origin + 0.99);
+      const fade = analyzePcmWindow(channelData, 48000, origin + 1.00, origin + 1.010);
+      const mid = analyzePcmWindow(channelData, 48000, origin + 1.0035, origin + 1.0065);
+      const post = analyzePcmWindow(channelData, 48000, origin + 1.02, origin + 1.12);
 
-    assert.equal(preFade.hasNaN, false);
-    assert.ok(Math.abs(preFade.rms - 0.5) < 0.01, `pre-fade RMS should stay near 0.5, got ${preFade.rms}`);
-    assert.equal(fadeOut.hasNaN, false);
-    assert.ok(fadeOut.maxStep < 0.02, `silent-target fade-out smooth: maxStep=${fadeOut.maxStep}`);
-    assert.ok(postBoundary.maxAbs < 1e-4, `post-boundary silent lane stays silent: maxAbs=${postBoundary.maxAbs}`);
+      // Equal-power sum of coherent in-phase signals yields `(cos(theta)+sin(theta)) * s(t)`:
+      // midpoint peak = sqrt(2) * A = 0.3536, energy ratio = 1 + 2/pi = 1.6366, RMS ratio = 1.2793.
+      const rmsRatio = fade.rms / pre.rms;
+      const energyRatio = fade.meanSquare / pre.meanSquare;
+      console.log(`[PCM Case 2a Correlated same-polarity 400Hz] corr=${corr.toFixed(4)}, preRms=${pre.rms.toFixed(4)}, fadeRms=${fade.rms.toFixed(4)}, rmsRatio=${rmsRatio.toFixed(4)}, energyRatio=${energyRatio.toFixed(4)}, midPeak=${mid.maxAbs.toFixed(4)}, maxStep=${fade.maxStep.toFixed(4)}`);
+      assert.equal(fade.hasNaN, false);
+      assert.ok(Math.abs(rmsRatio - Math.sqrt(1 + 2 / Math.PI)) < 0.03, `expected constructive RMS ratio ~1.2793, got ${rmsRatio}`);
+      assert.ok(Math.abs(energyRatio - (1 + 2 / Math.PI)) < 0.08, `expected constructive energy ratio ~1.6366, got ${energyRatio}`);
+      assert.ok(mid.maxAbs > 0.33 && mid.maxAbs < 0.36, `expected sqrt(2)*0.25 = 0.3536 midpoint sum, got ${mid.maxAbs}`);
+      assert.ok(fade.maxStep < 0.03, `smooth same-polarity crossfade: maxStep=${fade.maxStep}`);
+      assert.ok(Math.abs(post.rms - pre.rms) < 0.002);
+    }
+
+    // 2b) Chained multi-wrap correlated DC +0.5 across w = 2..5 (verifies `sin-in -> 1.0 -> cos-out` without NaN or attenuation dip)
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer('dc', makeBuffer(20, () => 0.5));
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // 0.25s wraps
+      const crossClip = makeAudioClip({ id: 'pcm-cross', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'dc' });
+      engine.play([], [crossClip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 1.60, 0.015);
+      const { channelData } = ctx.exportAsAudioData!();
+
+      for (let w = 2; w <= 5; w += 1) {
+        const boundary = origin + w * 0.25;
+        const seamWindow = analyzePcmWindow(channelData, 48000, boundary - 0.005, boundary + 0.015);
+        assert.equal(seamWindow.hasNaN, false, `wrap ${w} produced no NaN`);
+        assert.ok(seamWindow.minAbs >= 0.48, `anti-attenuation failed at wrap ${w}: minAbs=${seamWindow.minAbs}`);
+        assert.ok(seamWindow.maxAbs <= 0.75, `unexpected amplitude overshoot at wrap ${w}: maxAbs=${seamWindow.maxAbs}`);
+        assert.ok(seamWindow.maxStep < 0.02, `discontinuity at wrap ${w}: maxStep=${seamWindow.maxStep}`);
+      }
+    }
   });
 
-  it('PCM Cases 4 & 5: mid-fade cancel recovers to unity without WAE -14 dB click, and consecutive reschedule during 5ms recovery stays NaN-free and smooth', () => {
-    // 1) Pure mid-fade cancel recovery in WAE (no cancelAndHoldAtTime)
+  it('PCM Case 3: phase-inverted outgoing and incoming material explicitly verifies expected equal-power cancellation notch', () => {
+    // Documented equal-power cancellation contract (design intentionally preserved as sin/cos):
+    // For 180-deg phase-inverted identical material (`out = -A`, `in = +A`), the equal-power
+    // crossfade `(sin(theta) - cos(theta)) * A` passes cleanly through 0 at midpoint `theta = pi/4`
+    // (`W + F/2`), reversing polarity cleanly without clicks or NaNs, with expected energy ratio
+    // `1 - 2/pi ≈ 0.3634` (`RMS ratio ≈ 0.6028`, `-4.4 dB`) across `[W, W + F]`.
+    const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+    const buf = makeBuffer(2.0, i => {
+      const t = i / 48000;
+      const amp = t < 0.25 ? 0.30 : -0.30; // incoming [0, 0.25) = +0.30; outgoing at W2 [0.50, 0.51) = -0.30
+      return amp * Math.sin(2 * Math.PI * 400 * t);
+    });
+    const fadeSamples = Math.round(0.010 * 48000);
+    const corr = computePearsonCorrelation(
+      buf.getChannelData(0).subarray(0, fadeSamples),
+      buf.getChannelData(0).subarray(Math.round(0.50 * 48000), Math.round(0.50 * 48000) + fadeSamples),
+      fadeSamples,
+    );
+    assert.ok(corr < -0.999, `phase-inverted pair must have corr ~ -1: corr=${corr}`);
+
+    engine.setSampleBuffer('phase-inv', buf);
+    engine.setBpm(240);
+    engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W1=0.50s, W2=1.00s
+    const clip = makeAudioClip({ id: 'pcm-phase-inv', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'phase-inv' });
+    engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+    const origin = internals.transport!.clockOrigin;
+    advanceEngineClock(internals, env, origin + 1.15, 0.015);
+    const { channelData } = ctx.exportAsAudioData!();
+
+    const pre = analyzePcmWindow(channelData, 48000, origin + 0.85, origin + 0.99);
+    const fade = analyzePcmWindow(channelData, 48000, origin + 1.00, origin + 1.010);
+    const notch = analyzePcmWindow(channelData, 48000, origin + 1.0040, origin + 1.0060);
+    const post = analyzePcmWindow(channelData, 48000, origin + 1.02, origin + 1.12);
+
+    const rmsRatio = fade.rms / pre.rms;
+    const energyRatio = fade.meanSquare / pre.meanSquare;
+    const notchRatio = notch.rms / pre.rms;
+    console.log(`[PCM Case 3 Phase-inverted 400Hz] corr=${corr.toFixed(4)}, preRms=${pre.rms.toFixed(4)}, fadeRms=${fade.rms.toFixed(4)}, rmsRatio=${rmsRatio.toFixed(4)}, energyRatio=${energyRatio.toFixed(4)}, notchRms=${notch.rms.toFixed(4)}, notchMax=${notch.maxAbs.toFixed(4)}, postRms=${post.rms.toFixed(4)}, maxStep=${fade.maxStep.toFixed(4)}`);
+
+    assert.equal(fade.hasNaN, false);
+    assert.ok(Math.abs(pre.rms - 0.2121) < 0.002);
+    assert.ok(Math.abs(post.rms - 0.2121) < 0.002);
+    assert.ok(Math.abs(rmsRatio - Math.sqrt(1 - 2 / Math.PI)) < 0.03, `expected equal-power cancellation RMS ratio ~0.6028, got ${rmsRatio}`);
+    assert.ok(Math.abs(energyRatio - (1 - 2 / Math.PI)) < 0.04, `expected energy ratio ~0.3634, got ${energyRatio}`);
+    assert.ok(notchRatio < 0.25 && notch.maxAbs < 0.09, `expected deep phase-cancellation notch around midpoint W+5ms: notchRatio=${notchRatio}, notchMax=${notch.maxAbs}`);
+    assert.ok(fade.maxStep < 0.03, `polarity transition smooth without click: maxStep=${fade.maxStep}`);
+  });
+
+  it('PCM Case 4: multiple lanes prove independent lane fades and zero cross-lane attenuation', () => {
+    // 4a) Isolated stereo lanes: Lane 0 (pan=-1 -> Left) 10ms crossfade at W2=0.50s while
+    // Lane 1 (pan=+1 -> Right) executes 10ms silent-target pre-fade [0.490, 0.500] and retires cleanly.
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer('l0-tone', makeBuffer(4, i => 0.25 * Math.sin((2 * Math.PI * 400 * i) / 48000)));
+      engine.setSampleBuffer('l1-tone', makeBuffer(4, i => 0.25 * Math.sin((2 * Math.PI * 700 * i) / 48000)));
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1=0.25s, W2=0.50s
+
+      const ch0: Channel = { ...makeAudioChannel('ch-l0', 1), pan: -1 };
+      const ch1: Channel = { ...makeAudioChannel('ch-l1', 2), pan: +1 };
+      const c0 = makeAudioClip({ id: 'ml-0', trackIndex: 0, channelId: 'ch-l0', startBar: 0, lengthBars: 4, audioBufferId: 'l0-tone' });
+      const c1 = makeAudioClip({ id: 'ml-1', trackIndex: 1, channelId: 'ch-l1', startBar: 0, lengthBars: 4, audioBufferId: 'l1-tone' });
+
+      engine.play([ch0, ch1], [c0, c1], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 0.28, 0.01);
+      // Shift Lane 1 past loopStart so W2=0.50s triggers silent-target fade-out [0.490, 0.500] ONLY on Lane 1
+      engine.synchronizePlaybackState({ clips: [c0, { ...c1, startBar: 0.08 }] });
+      advanceEngineClock(internals, env, origin + 0.60, 0.010);
+      const { channelData } = ctx.exportAsAudioData!();
+
+      const l0Pre = analyzeChannelWindow(channelData, 48000, origin + 0.35, origin + 0.48, 0);
+      const l0DuringL1Fade = analyzeChannelWindow(channelData, 48000, origin + 0.490, origin + 0.500, 0);
+      const l0Xfade = analyzeChannelWindow(channelData, 48000, origin + 0.500, origin + 0.510, 0);
+      const l0Post = analyzeChannelWindow(channelData, 48000, origin + 0.515, origin + 0.58, 0);
+
+      const l1Pre = analyzeChannelWindow(channelData, 48000, origin + 0.35, origin + 0.48, 1);
+      const l1FadeOut = analyzeChannelWindow(channelData, 48000, origin + 0.490, origin + 0.500, 1);
+      const l1PostRetire = analyzeChannelWindow(channelData, 48000, origin + 0.503, origin + 0.57, 1);
+
+      console.log(`[PCM Case 4a Multi-lane xfade+silent] L0 pre=${l0Pre.rms.toFixed(4)}, L0_during_L1_fade=${l0DuringL1Fade.rms.toFixed(4)}, L0_xfade=${l0Xfade.rms.toFixed(4)}, L0_post=${l0Post.rms.toFixed(4)} | L1 pre=${l1Pre.rms.toFixed(4)}, L1_fadeOut=${l1FadeOut.rms.toFixed(4)}, L1_postMax=${l1PostRetire.maxAbs.toFixed(6)}`);
+
+      assert.equal(l0Xfade.hasNaN, false);
+      assert.equal(l1FadeOut.hasNaN, false);
+      // Zero cross-lane attenuation on Lane 0 while Lane 1 pre-fades to silence
+      assert.ok(Math.abs(l0DuringL1Fade.rms - l0Pre.rms) < 0.005, `Lane 1 fade attenuated Lane 0: pre=${l0Pre.rms}, during=${l0DuringL1Fade.rms}`);
+      assert.ok(Math.abs(l0Xfade.rms / l0Pre.rms - Math.sqrt(1 + 2 / Math.PI)) < 0.03);
+      assert.ok(Math.abs(l0Post.rms - l0Pre.rms) < 0.005);
+      // Lane 1 fades smoothly [0.490, 0.500] and emits zero PCM after retirement
+      assert.ok(Math.abs(l1FadeOut.rms / l1Pre.rms - Math.SQRT1_2) < 0.03, `expected cos fade-out RMS ~0.7071*pre, got ${l1FadeOut.rms / l1Pre.rms}`);
+      assert.ok(l1FadeOut.maxStep < 0.05);
+      assert.ok(l1PostRetire.maxAbs < 1e-4, `Lane 1 leaked after retirement: maxAbs=${l1PostRetire.maxAbs}`);
+    }
+
+    // 4b) Independent per-lane durations: Lane 0 keeps full 10ms crossfade while Lane 1 uses bounded 4ms crossfade
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer('l0-10ms', makeBuffer(4, i => 0.25 * Math.sin((2 * Math.PI * 400 * i) / 48000)));
+      engine.setSampleBuffer('l1-4ms', makeBuffer(4, i => 0.25 * Math.sin((2 * Math.PI * 700 * i) / 48000)));
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1=0.25s, W2=0.50s
+
+      const ch0: Channel = { ...makeAudioChannel('ch-10', 1), pan: -1 };
+      const ch1: Channel = { ...makeAudioChannel('ch-4', 2), pan: +1 };
+      const c0 = makeAudioClip({ id: 'dur-0', trackIndex: 0, channelId: 'ch-10', startBar: 0, lengthBars: 4, audioBufferId: 'l0-10ms' });
+      // lengthBars 0.256 => Pass 1 runs [0.250, 0.506] leaving 6ms past W2 => 6ms - 2ms retire margin = 4ms fade!
+      const c1 = makeAudioClip({ id: 'dur-1', trackIndex: 1, channelId: 'ch-4', startBar: 0, lengthBars: 0.256, audioBufferId: 'l1-4ms' });
+
+      engine.play([ch0, ch1], [c0, c1], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 0.60, 0.010);
+      const { channelData } = ctx.exportAsAudioData!();
+
+      const l0Pre = analyzeChannelWindow(channelData, 48000, origin + 0.35, origin + 0.48, 0);
+      const l0TailHalf = analyzeChannelWindow(channelData, 48000, origin + 0.505, origin + 0.509, 0);
+      const l1Pre = analyzeChannelWindow(channelData, 48000, origin + 0.35, origin + 0.48, 1);
+      const l1First4ms = analyzeChannelWindow(channelData, 48000, origin + 0.500, origin + 0.504, 1);
+      const l1TailHalf = analyzeChannelWindow(channelData, 48000, origin + 0.505, origin + 0.509, 1);
+
+      console.log(`[PCM Case 4b Independent durations] L0_pre=${l0Pre.rms.toFixed(4)}, L0_[5..9ms]=${l0TailHalf.rms.toFixed(4)} | L1_pre=${l1Pre.rms.toFixed(4)}, L1_[0..4ms]=${l1First4ms.rms.toFixed(4)}, L1_[5..9ms]=${l1TailHalf.rms.toFixed(4)}`);
+
+      assert.ok(l1First4ms.rms / l1Pre.rms > 1.25, `Lane 1 active in [0..4ms]: ratio=${l1First4ms.rms / l1Pre.rms}`);
+      assert.ok(Math.abs(l1TailHalf.rms - l1Pre.rms) < 0.006, `Lane 1 already settled by 5ms: ${l1TailHalf.rms} vs ${l1Pre.rms}`);
+      assert.ok(l0TailHalf.rms / l0Pre.rms > 1.25, `Lane 0 still crossfading across [5..9ms] (10ms not shrunk to 4ms!): ratio=${l0TailHalf.rms / l0Pre.rms}`);
+    }
+
+    // 4c) Clean boundary-ending clip (`endBar === loopEndBar`) preserves natural pre-boundary amplitude without premature 10ms seam fade-out
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer('clean-end', makeBuffer(4, () => 0.5));
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1=0.25s, W2=0.50s
+      // `bridgeClip` spans W1=[0.25s] without re-entering at loopStart=0 so `cleanEndClip` starts Pass 1 at W1
+      // with `fadeInHandledBySeam=true` (unity gain in WAE) and ends cleanly at loopEnd (`0 + 0.25 = 0.25` -> W2=0.50s).
+      const bridgeClip = makeAudioClip({ id: 'bridge-w1', trackIndex: 0, startBar: 0.05, lengthBars: 0.25, audioBufferId: 'clean-end' });
+      const cleanEndClip = makeAudioClip({ id: 'clean-end-clip', trackIndex: 0, startBar: 0, lengthBars: 0.25, audioBufferId: 'clean-end' });
+      engine.play([], [bridgeClip, cleanEndClip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 0.54, 0.01);
+      const { channelData } = ctx.exportAsAudioData!();
+      const pre = analyzePcmWindow(channelData, 48000, origin + 0.32, origin + 0.48);
+      const rightBeforeEnd = analyzePcmWindow(channelData, 48000, origin + 0.485, origin + 0.497);
+      console.log(`[PCM Case 4c Clean end at W] preRms=${pre.rms.toFixed(4)}, rightBeforeEndMin=${rightBeforeEnd.minAbs.toFixed(4)}`);
+      assert.ok(Math.abs(pre.rms - 0.5) < 0.005);
+      assert.ok(rightBeforeEnd.minAbs > 0.48, `clean boundary-ending clip was not clipped by 10ms seam fade-out: minAbs=${rightBeforeEnd.minAbs}`);
+    }
+  });
+
+  it('PCM Case 5: two outgoing clips transitioning to one incoming clip on the same lane', () => {
+    // 5a) Orthogonal tone verification (`300 Hz` outA + `700 Hz` outB -> single `1100 Hz` inC on Lane 0)
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer('out-a', makeBuffer(4, i => 0.20 * Math.sin((2 * Math.PI * 300 * i) / 48000)));
+      engine.setSampleBuffer('out-b', makeBuffer(4, i => 0.20 * Math.sin((2 * Math.PI * 700 * i) / 48000)));
+      engine.setSampleBuffer('in-c', makeBuffer(4, i => 0.25 * Math.sin((2 * Math.PI * 1100 * i) / 48000)));
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1=0.25s, W2=0.50s
+
+      const outA = makeAudioClip({ id: 'two-out-a', trackIndex: 0, startBar: 0, lengthBars: 2, audioBufferId: 'out-a' });
+      const outB = makeAudioClip({ id: 'two-out-b', trackIndex: 0, startBar: 0, lengthBars: 2, audioBufferId: 'out-b' });
+      const inC = makeAudioClip({ id: 'one-in-c', trackIndex: 0, startBar: 0, lengthBars: 2, audioBufferId: 'in-c' });
+
+      engine.play([], [outA, outB], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 0.28, 0.015);
+      // During Pass 1 (both outA and outB running at unity past W2=0.50s), move both past loopStart
+      // (startBar=0.12 => next pass onset at 0.62s, well past post-seam window) and insert single inC
+      // at loopStart=0 so W2 executes a true 2-outgoing -> 1-incoming crossfade.
+      engine.synchronizePlaybackState({
+        clips: [{ ...outA, startBar: 0.12 }, { ...outB, startBar: 0.12 }, inC],
+      });
+      advanceEngineClock(internals, env, origin + 0.60, 0.010);
+      const { channelData } = ctx.exportAsAudioData!();
+      const left = channelData[0];
+
+      const pre300 = measureToneAmplitude(left, 48000, 300, origin + 0.32, origin + 0.48);
+      const pre700 = measureToneAmplitude(left, 48000, 700, origin + 0.32, origin + 0.48);
+      const pre1100 = measureToneAmplitude(left, 48000, 1100, origin + 0.32, origin + 0.48);
+      const fade = analyzePcmWindow(channelData, 48000, origin + 0.500, origin + 0.510);
+      // Exact 40 ms (`[0.520, 0.560]`) rectangular window (12/28/44 exact integer cycles of 300/700/1100 Hz)
+      const post300 = measureToneAmplitude(left, 48000, 300, origin + 0.520, origin + 0.560);
+      const post700 = measureToneAmplitude(left, 48000, 700, origin + 0.520, origin + 0.560);
+      const post1100 = measureToneAmplitude(left, 48000, 1100, origin + 0.520, origin + 0.560);
+
+      console.log(`[PCM Case 5a 2-out -> 1-in tones] pre(300/700/1100)=${pre300.toFixed(4)}/${pre700.toFixed(4)}/${pre1100.toFixed(4)}, post=${post300.toFixed(5)}/${post700.toFixed(5)}/${post1100.toFixed(4)}, fadeMaxStep=${fade.maxStep.toFixed(4)}`);
+
+      assert.equal(fade.hasNaN, false);
+      assert.ok(Math.abs(pre300 - 0.20) < 0.002 && Math.abs(pre700 - 0.20) < 0.002 && pre1100 < 0.002);
+      assert.ok(fade.maxStep < 0.055, `smooth 2-to-1 crossfade transition: maxStep=${fade.maxStep}`);
+      assert.ok(post300 < 1e-4 && post700 < 1e-4, `both outgoing clips retired cleanly: 300=${post300}, 700=${post700}`);
+      assert.ok(Math.abs(post1100 - 0.25) < 0.002, `single incoming clip settled at full amplitude: ${post1100}`);
+    }
+
+    // 5b) Correlated DC amplitude continuity (`0.25 + 0.25 = 0.50` outgoing -> `0.50` incoming on same lane)
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer('dc-25', makeBuffer(4, () => 0.25));
+      engine.setSampleBuffer('dc-50', makeBuffer(4, () => 0.50));
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 });
+
+      const outA = makeAudioClip({ id: 'dc-out-a', trackIndex: 0, startBar: 0, lengthBars: 2, audioBufferId: 'dc-25' });
+      const outB = makeAudioClip({ id: 'dc-out-b', trackIndex: 0, startBar: 0, lengthBars: 2, audioBufferId: 'dc-25' });
+      const inC = makeAudioClip({ id: 'dc-in-c', trackIndex: 0, startBar: 0, lengthBars: 2, audioBufferId: 'dc-50' });
+
+      engine.play([], [outA, outB], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 0.28, 0.015);
+      engine.synchronizePlaybackState({
+        clips: [{ ...outA, startBar: 0.12 }, { ...outB, startBar: 0.12 }, inC],
+      });
+      advanceEngineClock(internals, env, origin + 0.60, 0.010);
+      const { channelData } = ctx.exportAsAudioData!();
+
+      const pre = analyzePcmWindow(channelData, 48000, origin + 0.32, origin + 0.48);
+      const seam = analyzePcmWindow(channelData, 48000, origin + 0.495, origin + 0.515);
+      const post = analyzePcmWindow(channelData, 48000, origin + 0.515, origin + 0.58);
+
+      console.log(`[PCM Case 5b 2-out -> 1-in DC] preRms=${pre.rms.toFixed(4)}, seamMin=${seam.minAbs.toFixed(4)}, seamMax=${seam.maxAbs.toFixed(4)}, postRms=${post.rms.toFixed(4)}, maxStep=${seam.maxStep.toFixed(4)}`);
+      assert.equal(seam.hasNaN, false);
+      assert.ok(Math.abs(pre.rms - 0.50) < 0.005);
+      assert.ok(seam.minAbs >= 0.48, `2-to-1 seam did not attenuate below unity: minAbs=${seam.minAbs}`);
+      assert.ok(seam.maxAbs <= 0.75, `2-to-1 seam bounded by sqrt(2)*0.5: maxAbs=${seam.maxAbs}`);
+      assert.ok(seam.maxStep < 0.02);
+      assert.ok(Math.abs(post.rms - 0.50) < 0.005);
+    }
+  });
+
+  it('PCM Case 6: wrap cancellation and rescheduling, including mid-fade recovery without WAE -14 dB click', () => {
+    // 6a) Live production `synchronizePlaybackState` mid-fade cancellation -> 5 ms linear recovery -> immediate crossfade reschedule at W2
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer('dc-live-rec', makeBuffer(20, () => 0.5));
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1=0.25s, W2=0.50s
+      const clip = makeAudioClip({ id: 'pcm-live-rec', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'dc-live-rec' });
+
+      engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+      advanceEngineClock(internals, env, origin + 0.28, 0.01);
+      // Schedule silent-target fade [0.490, 0.500] at W2=0.50s on Pass 1
+      engine.synchronizePlaybackState({ clips: [{ ...clip, startBar: 0.1 }] });
+      // Advance into active fade curve (+0.495s), then restore clip at loopStart=0 via public synchronizePlaybackState!
+      advanceEngineClock(internals, env, origin + 0.495, 0.005);
+      engine.synchronizePlaybackState({ clips: [clip] });
+      advanceEngineClock(internals, env, origin + 0.525, 0.002);
+
+      const { channelData } = ctx.exportAsAudioData!();
+      const windowAll = analyzePcmWindow(channelData, 48000, origin + 0.488, origin + 0.515);
+      const settled = analyzePcmWindow(channelData, 48000, origin + 0.512, origin + 0.524);
+      console.log(`[PCM Case 6a Live synchronizePlaybackState mid-fade cancel->resched] minAbs=${windowAll.minAbs.toFixed(4)}, maxAbs=${windowAll.maxAbs.toFixed(4)}, maxStep=${windowAll.maxStep.toFixed(4)}, settledRms=${settled.rms.toFixed(4)}`);
+      assert.equal(windowAll.hasNaN, false);
+      assert.ok(windowAll.minAbs > 0.25, `live mid-fade recovery+reschedule stayed continuous: minAbs=${windowAll.minAbs}`);
+      assert.ok(windowAll.maxStep < 0.02, `smooth step: maxStep=${windowAll.maxStep}`);
+      assert.ok(Math.abs(settled.rms - 0.50) < 0.005);
+    }
+
+    // 6b) Pure mid-fade cancel recovery in WAE without subsequent reschedule (settles cleanly back to 0.500 unity)
     {
       const { engine, internals, ctx, makeBuffer, env } = setup(48000);
       engine.setSampleBuffer('dc-rec1', makeBuffer(20, () => 0.5));
-      engine.setBpm(240); // 0.25 bar = 0.25s
-      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1 = 0.25s, W2 = 0.50s
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 });
       const clip = makeAudioClip({ id: 'pcm-rec1', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'dc-rec1' });
 
       engine.play([], [clip], 'song', undefined, defaultMixerTracks());
       const origin = internals.transport!.clockOrigin;
       advanceEngineClock(internals, env, origin + 0.28, 0.01);
-      // Shift clip startBar past loopStart so W2 = 0.50s schedules silent-target fade [0.490, 0.500] on Pass 1
       engine.synchronizePlaybackState({ clips: [{ ...clip, startBar: 0.1 }] });
-      // Advance to +0.495s (MID-FADE: cos gain ~ 0.707) and cancel the wrap!
       advanceEngineClock(internals, env, origin + 0.495, 0.005);
       const pendingWrap = internals.pendingSongLoopWrapsOrder[0];
       assert.ok(pendingWrap);
@@ -940,27 +1371,26 @@ describe('Phase 16B Stage 2 — all 6 real PCM checks via web-audio-engine@0.13.
       const { channelData } = ctx.exportAsAudioData!();
       const recovery = analyzePcmWindow(channelData, 48000, origin + 0.488, origin + 0.508);
       const settled = analyzePcmWindow(channelData, 48000, origin + 0.502, origin + 0.515);
+      console.log(`[PCM Case 6b Mid-fade cancel recovery] minAbs=${recovery.minAbs.toFixed(4)}, maxStep=${recovery.maxStep.toFixed(4)}, settledRms=${settled.rms.toFixed(4)}`);
       assert.equal(recovery.hasNaN, false, 'no NaN during WAE mid-fade recovery');
       assert.ok(recovery.minAbs > 0.30, `WAE mid-fade cancel did not click/drop near 0: minAbs=${recovery.minAbs}`);
       assert.ok(recovery.maxStep < 0.02, `smooth WAE mid-fade recovery step: maxStep=${recovery.maxStep}`);
       assert.ok(Math.abs(settled.rms - 0.5) < 0.01, `recovered back to full unity 0.500: rms=${settled.rms}`);
     }
 
-    // 2) Consecutive reschedule during the 5 ms recovery ramp (via live wrap cancel -> immediate reschedule)
+    // 6c) Consecutive reschedule during the 5 ms recovery ramp (cancel at +0.495s -> reschedule at +0.497s)
     {
       const { engine, internals, ctx, makeBuffer, env } = setup(48000);
       engine.setSampleBuffer('dc-rec2', makeBuffer(20, () => 0.5));
       engine.setBpm(240);
-      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 }); // W1 = 0.25s, W2 = 0.50s
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 });
       const clip = makeAudioClip({ id: 'pcm-rec2', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'dc-rec2' });
 
       engine.play([], [clip], 'song', undefined, defaultMixerTracks());
       const origin = internals.transport!.clockOrigin;
       advanceEngineClock(internals, env, origin + 0.28, 0.01);
-      engine.synchronizePlaybackState({ clips: [{ ...clip, startBar: 0.1 }] }); // W2 = 0.50s silent-target fade [0.490, 0.500]
+      engine.synchronizePlaybackState({ clips: [{ ...clip, startBar: 0.1 }] });
       advanceEngineClock(internals, env, origin + 0.495, 0.005);
-      // Mid-fade cancel -> recovery [0.495, 0.500], immediately followed at +0.497 by restoring clip at loopStart
-      // (so W2 = 0.500 becomes an equal-power crossfade inside the 5 ms recovery ramp!)
       const pendingWrap = internals.pendingSongLoopWrapsOrder[0];
       (engine as unknown as { handleSongLoopWrapCancelled: (e: unknown) => void }).handleSongLoopWrapCancelled({
         ...pendingWrap,
@@ -976,9 +1406,98 @@ describe('Phase 16B Stage 2 — all 6 real PCM checks via web-audio-engine@0.13.
 
       const { channelData } = ctx.exportAsAudioData!();
       const windowAll = analyzePcmWindow(channelData, 48000, origin + 0.488, origin + 0.515);
+      console.log(`[PCM Case 6c Consecutive cancel->resched in 5ms recovery] minAbs=${windowAll.minAbs.toFixed(4)}, maxStep=${windowAll.maxStep.toFixed(4)}`);
       assert.equal(windowAll.hasNaN, false, 'no NaN during consecutive cancel->reschedule inside 5ms recovery');
       assert.ok(windowAll.minAbs > 0.30, `consecutive reschedule preserved smooth energy: minAbs=${windowAll.minAbs}`);
       assert.ok(windowAll.maxStep < 0.02, `smooth transition step: maxStep=${windowAll.maxStep}`);
+    }
+  });
+
+  it('PCM Pre-commit wrap cancellation: renders across previously scheduled incoming start time with zero audible leakage (plus non-vacuous control)', () => {
+    // 7a) Paired control (`cancel=false`) vs pre-commit cancel (`cancel=true`) across W2 = 1.00s:
+    // Buffer has loud 700 Hz in [0, 0.30) and silence in [0.30, 0.60), clip length 0.55 bars =>
+    // Pass 1 renders loud 700 Hz [0.50, 0.80) with `fadeInHandledBySeam=true`, then goes silent
+    // before W2=1.00s so any Pass 2 playback across [0.99, 1.22] is solely the W2 incoming source!
+    const runPreCommitScenario = (cancelBeforeCommit: boolean) => {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer(
+        'pre-leak-buf',
+        makeBuffer(2.0, i => {
+          const t = i / 48000;
+          return t < 0.30 ? 0.35 * Math.sin(2 * Math.PI * 700 * t) : 0;
+        }),
+      );
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W1=0.50s, W2=1.00s
+      const clip = makeAudioClip({ id: 'pcm-pre-cancel', trackIndex: 0, startBar: 0, lengthBars: 0.55, audioBufferId: 'pre-leak-buf' });
+      engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+
+      // Advance into Pass 1 pre-commit window for W2=1.00s (`origin + 0.885s`)
+      advanceEngineClock(internals, env, origin + 0.885, 0.015);
+      const pendingBeforeCancel = internals.pendingSongLoopWrapsOrder.length;
+      assert.equal(pendingBeforeCancel, 1, 'W2 wrap must already be pre-scheduled before commit');
+
+      if (cancelBeforeCommit) {
+        engine.setPlaylistLoop(undefined);
+        assert.equal(internals.pendingSongLoopWrapsOrder.length, 0);
+      }
+      // Advance well past W2=1.00s (previously scheduled incoming source start time)
+      advanceEngineClock(internals, env, origin + 1.25, 0.015);
+      const { channelData } = ctx.exportAsAudioData!();
+      return {
+        pass1Active: analyzePcmWindow(channelData, 48000, origin + 0.52, origin + 0.78),
+        aroundW2: analyzePcmWindow(channelData, 48000, origin + 0.98, origin + 1.22),
+      };
+    };
+
+    const uncancelledControl = runPreCommitScenario(false);
+    const cancelledPreCommit = runPreCommitScenario(true);
+    console.log(
+      `[PCM Pre-commit control vs cancelled] uncancelled Pass2(rms=${uncancelledControl.aroundW2.rms.toFixed(4)}, max=${uncancelledControl.aroundW2.maxAbs.toFixed(4)}) | cancelled Pass1(rms=${cancelledPreCommit.pass1Active.rms.toFixed(4)}) -> cancelled W2 window(rms=${cancelledPreCommit.aroundW2.rms.toFixed(6)}, max=${cancelledPreCommit.aroundW2.maxAbs.toFixed(6)})`,
+    );
+
+    assert.ok(uncancelledControl.aroundW2.rms > 0.22 && uncancelledControl.aroundW2.maxAbs > 0.34, 'control run proves future incoming source plays loudly at W2 when uncancelled');
+    assert.ok(cancelledPreCommit.pass1Active.rms > 0.24, 'prior Pass 1 rendered normally before cancellation');
+    assert.equal(cancelledPreCommit.aroundW2.hasNaN, false);
+    assert.ok(cancelledPreCommit.aroundW2.maxAbs < 1e-6, `cancelled future incoming source leaked PCM: maxAbs=${cancelledPreCommit.aroundW2.maxAbs}`);
+    assert.ok(cancelledPreCommit.aroundW2.rms < 1e-6);
+
+    // 7b) Pre-commit cancel while outgoing continues across W2: outgoing `300 Hz` continues smoothly
+    // with zero pre-fade dip while cancelled incoming `700 Hz` produces zero tone leakage past W2.
+    {
+      const { engine, internals, ctx, makeBuffer, env } = setup(48000);
+      engine.setSampleBuffer(
+        'pre-cont-buf',
+        makeBuffer(2.0, i => {
+          const t = i / 48000;
+          return t < 0.25
+            ? 0.25 * Math.sin(2 * Math.PI * 700 * t) // incoming at loopStart [0, 0.25)
+            : 0.25 * Math.sin(2 * Math.PI * 300 * t); // outgoing spanning W2=1.00s [0.25, 2.0)
+        }),
+      );
+      engine.setBpm(240);
+      engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W1=0.50s, W2=1.00s
+      const clip = makeAudioClip({ id: 'pcm-pre-cont', trackIndex: 0, startBar: 0, lengthBars: 4, audioBufferId: 'pre-cont-buf' });
+      engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+      const origin = internals.transport!.clockOrigin;
+
+      advanceEngineClock(internals, env, origin + 0.885, 0.015);
+      assert.equal(internals.pendingSongLoopWrapsOrder.length, 1);
+      engine.setPlaylistLoop(undefined);
+      advanceEngineClock(internals, env, origin + 1.25, 0.015);
+      const { channelData } = ctx.exportAsAudioData!();
+      const left = channelData[0];
+
+      const post300 = measureToneAmplitude(left, 48000, 300, origin + 0.99, origin + 1.22);
+      const post700 = measureToneAmplitude(left, 48000, 700, origin + 0.99, origin + 1.22);
+      const acrossW2 = analyzePcmWindow(channelData, 48000, origin + 0.985, origin + 1.025);
+      console.log(`[PCM Pre-commit ongoing outgoing] post300=${post300.toFixed(4)}, cancelled700=${post700.toFixed(6)}, maxStep=${acrossW2.maxStep.toFixed(4)}`);
+
+      assert.equal(acrossW2.hasNaN, false);
+      assert.ok(Math.abs(post300 - 0.25) < 0.003, `outgoing 300Hz continued smoothly past cancelled W2: ${post300}`);
+      assert.ok(post700 < 1e-4, `cancelled incoming 700Hz leaked across W2: ${post700}`);
+      assert.ok(acrossW2.maxStep < 0.02, `no discontinuity at cancelled W2: maxStep=${acrossW2.maxStep}`);
     }
   });
 });

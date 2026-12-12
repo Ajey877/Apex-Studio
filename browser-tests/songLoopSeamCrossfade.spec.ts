@@ -313,7 +313,7 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
         { id: 1, name: 'Insert 1', color: '#10b981', volume: 1, pan: 0, mute: false, solo: false, fxSlots: [], peakL: 0, peakR: 0 },
       ];
 
-      // 1) Pre-commit wrap cancellation at 60 BPM (`step = 0.25s`, loop = `[0, 0.25)` = `1.0s` => pre-commit `[0.76s, 0.88s]`)
+      // 1a) Pre-commit wrap cancellation immediately retires future incoming instance
       e.stop();
       e.setMasteringState({ ...masteringDefaults, enabled: false });
       e.setMasterVolume(1);
@@ -343,6 +343,72 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
       }
       const afterPreCancelMetrics = e.getSongLoopSeamMetrics();
       e.stop();
+
+      // 1b) Pre-commit wrap cancellation PCM leakage check:
+      // Clip plays [0, 0.125) bars = [0, 0.50s) at 60 BPM, then goes silent before W=1.00s.
+      // Cancel pending wrap when pendingWrapCount > 0 (~0.65s), keep rendering past W=1.00s to 1.25s,
+      // and prove zero audible leakage in real Chromium PCM across cancelled incoming start time W!
+      e.setBpm(60);
+      e.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.25 });
+      const preLeakClip: any = {
+        id: 'pre-cancel-pcm',
+        trackIndex: 0,
+        startBar: 0,
+        lengthBars: 0.125,
+        type: 'audio',
+        color: '#00e5ff',
+        name: 'PreCancelPcm',
+        audioBufferId: 'dc-cancel',
+      };
+      blocks = [];
+      capturing = true;
+      e.play([], [preLeakClip], 'song', undefined, tracks);
+      const preLeakOrigin = e.transport.clockOrigin;
+      const preLeakW = preLeakOrigin + 1.00;
+      let cancelledLeakWrap = false;
+      while (ctx.currentTime < preLeakOrigin + 1.25) {
+        if (!cancelledLeakWrap && e.getSongLoopSeamMetrics().pendingWrapCount > 0) {
+          e.setPlaylistLoop(undefined);
+          cancelledLeakWrap = e.getSongLoopSeamMetrics().pendingWrapCount === 0;
+        }
+        await new Promise(r => setTimeout(r, 10));
+      }
+      capturing = false;
+      e.stop();
+      let preLeakPass0Rms = 0;
+      let preLeakWindow = { count: 0, hasNaN: false, maxAbs: 0, rms: 0 };
+      {
+        const sorted = blocks.slice().sort((a, b) => a.frame - b.frame);
+        if (sorted.length > 0) {
+          const startFrame = sorted[0].frame;
+          const endFrame = sorted[sorted.length - 1].frame + sorted[sorted.length - 1].left.length;
+          const left = new Float32Array(Math.max(0, endFrame - startFrame));
+          for (const b of sorted) left.set(b.left, b.frame - startFrame);
+          const p0S = Math.max(0, Math.round((preLeakOrigin + 0.05) * sr) - startFrame);
+          const p0E = Math.min(left.length, Math.round((preLeakOrigin + 0.45) * sr) - startFrame);
+          let p0Sq = 0;
+          for (let i = p0S; i < p0E; i += 1) p0Sq += left[i] * left[i];
+          preLeakPass0Rms = p0E > p0S ? Math.sqrt(p0Sq / (p0E - p0S)) : 0;
+
+          const wS = Math.max(0, Math.round((preLeakW - 0.02) * sr) - startFrame);
+          const wE = Math.min(left.length, Math.round((preLeakW + 0.20) * sr) - startFrame);
+          let sq = 0;
+          let maxAbs = 0;
+          let hasNaN = false;
+          let count = 0;
+          for (let i = wS; i < wE; i += 1) {
+            const v = left[i];
+            if (!Number.isFinite(v)) {
+              hasNaN = true;
+              continue;
+            }
+            maxAbs = Math.max(maxAbs, Math.abs(v));
+            sq += v * v;
+            count += 1;
+          }
+          preLeakWindow = { count, hasNaN, maxAbs, rms: count > 0 ? Math.sqrt(sq / count) : 0 };
+        }
+      }
 
       // 2) Live Chromium cancelAndHoldAtTime mid-fade cancellation + immediate reschedule on production graph
       let midFadeResult = { capturedMidFade: false, hasNaN: false, minAbs: 0, maxStep: 0, rampKindAfterResched: '', incomingRampKind: '' };
@@ -435,6 +501,9 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
         hasCancelAndHold,
         cancelledPreCommit,
         afterPreCancelMetrics,
+        cancelledLeakWrap,
+        preLeakPass0Rms,
+        preLeakWindow,
         midFadeResult,
       };
     });
@@ -444,6 +513,12 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
     expect(res.cancelledPreCommit).toBe(true);
     expect(res.afterPreCancelMetrics.pendingWrapCount).toBe(0);
     expect(res.afterPreCancelMetrics.connectedInstances).toBe(1);
+    expect(res.cancelledLeakWrap).toBe(true);
+    expect(res.preLeakPass0Rms).toBeGreaterThan(0.45);
+    expect(res.preLeakWindow.count).toBeGreaterThan(2000);
+    expect(res.preLeakWindow.hasNaN).toBe(false);
+    expect(res.preLeakWindow.maxAbs).toBeLessThan(1e-4);
+    expect(res.preLeakWindow.rms).toBeLessThan(1e-4);
     expect(res.midFadeResult.capturedMidFade).toBe(true);
     expect(res.midFadeResult.hasNaN).toBe(false);
     expect(res.midFadeResult.minAbs).toBeGreaterThan(0.25);
