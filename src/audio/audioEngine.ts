@@ -10,6 +10,21 @@ import { normalizePlaylistLoopForPersistence, resolveSongLoopStepRange, type Pla
 import { PunchCancelledError, PunchCaptureWindow, type PunchWindowResult } from './punchCaptureWindow';
 import { scheduleMetronomeClick } from './metronomeClick';
 import { arpStepSeconds, resolveArpNoteDurationSteps, resolveArpRateSteps } from './noteGate';
+import {
+  DEFAULT_TRANSPORT_LOOKAHEAD_SECONDS,
+  MIN_SONG_LOOP_SEAM_FADE_SECONDS,
+  SONG_LOOP_SEAM_RETIRE_MARGIN_SECONDS,
+  STEADY_UNITY_SEAM_RAMP,
+  cancelSeamFadeToUnity,
+  computeConservativeConnectedInstanceBound,
+  computeLaneCrossfadeDuration,
+  computeLaneSilentTargetFadeDuration,
+  computeLookaheadPendingWrapBound,
+  scheduleSeamFadeIn,
+  scheduleSeamFadeOut,
+  type SongLoopClipInstance,
+  type SongLoopSeamMetrics,
+} from './songLoopClipSeam';
 import { resolveInaudibleTakeClipIds } from './takeLaneManager';
 import {
   createEqualPowerFadeCurve,
@@ -36,7 +51,12 @@ import {
   ChannelFreeze,
   ProjectMetadata
 } from '../types/daw';
-import { AudioClockTransport, TransportState } from './transport';
+import {
+  AudioClockTransport,
+  TransportState,
+  type SongLoopWrapCancelledEvent,
+  type SongLoopWrapEvent,
+} from './transport';
 import { findPatternForClip, isFullPatternPlaylistClip, resolvePlaylistClipChannels, resolveClipChannelContent, withPatternChannelContent } from '../state/patternContent';
 import {
   CHANNEL_FREEZE_MAX_SECONDS,
@@ -287,6 +307,25 @@ export interface InternalMidiMessageEvent {
 export interface SongEndPosition {
   positionSeconds: number;
   positionSteps: number;
+}
+
+interface PendingSongLoopWrapPlan {
+  readonly event: SongLoopWrapEvent;
+  readonly incomingInstances: SongLoopClipInstance[];
+  readonly outgoingRetirements: Array<{
+    readonly instance: SongLoopClipInstance;
+    readonly retireAtAudioTime: number;
+  }>;
+  readonly previousTailSlots: Map<string, SongLoopClipInstance[] | undefined>;
+}
+
+interface ClipSeamScheduleContext {
+  readonly originWrapId: number | null;
+  readonly slotKey?: string;
+  readonly seamFadeInSec?: number;
+  readonly fadeInHandledBySeam?: boolean;
+  readonly isCompSegment?: boolean;
+  readonly collector?: SongLoopClipInstance[];
 }
 
 interface WindowWithWebKitAudio extends Window {
@@ -1077,6 +1116,21 @@ class AudioEngine {
   private activeClipSourceChannels: Map<AudioBufferSourceNode, string> = new Map();
   /** Per-clip post-fade channel volume trim for channel-affiliated audio clips. */
   private activeClipChannelVolumes: Map<AudioBufferSourceNode, { channelId: string; baseVolume: number; gainNode: GainNode }> = new Map();
+  /** Phase 16B Stage 2: explicit per-instance lifecycle & seam registry. */
+  private nextClipInstanceId = 1;
+  private activeClipInstances: Map<AudioBufferSourceNode, SongLoopClipInstance> = new Map();
+  /** Latest scheduled future/active pass per clip slot (`clip.id`); never rolled backward on `onSongLoopBoundary`. */
+  private scheduledClipTailBySlot: Map<string, SongLoopClipInstance[]> = new Map();
+  /** Currently audible pass per clip slot (`clip.id`), updated on initial start/retrigger and `onSongLoopBoundary`. */
+  private audibleClipBySlot: Map<string, SongLoopClipInstance[]> = new Map();
+  /** Chronological queue of pending Song-mode loop wraps (`wrapAudioTime > now` until boundary flush). */
+  private pendingSongLoopWrapsOrder: SongLoopWrapEvent[] = [];
+  /** Per-wrap clip plans keyed by `wrapId`. */
+  private pendingSongLoopWrapPlans: Map<number, PendingSongLoopWrapPlan> = new Map();
+  /** Outgoing wrap instances waiting to cross `retireAtAudioTime` before disconnection. */
+  private pendingClipRetirements: Array<{ instance: SongLoopClipInstance; retireAtAudioTime: number }> = [];
+  /** Clip IDs already scheduled at `W` by `onSongLoopWrapScheduled` so `triggerCurrentStep` does not duplicate at `loopStart`. */
+  private wrapScheduledStartsByUnwrappedStep: Map<number, { wrapId: number; clipIds: Set<string> }> = new Map();
   /** Playlist lane rows muted for the active take; enforced before clips reach their mixer insert. */
   private playlistLaneMutes: Set<number> = new Set();
   /** Phase 1M — clip IDs of take-group members that are not the active take. Refreshed when clips change. */
@@ -5742,6 +5796,13 @@ class AudioEngine {
         activeClipSourceLanes: this.activeClipSourceLanes,
         activeClipSourceChannels: this.activeClipSourceChannels,
         activeClipChannelVolumes: this.activeClipChannelVolumes,
+        activeClipInstances: this.activeClipInstances,
+        scheduledClipTailBySlot: this.scheduledClipTailBySlot,
+        audibleClipBySlot: this.audibleClipBySlot,
+        pendingSongLoopWrapsOrder: this.pendingSongLoopWrapsOrder,
+        pendingSongLoopWrapPlans: this.pendingSongLoopWrapPlans,
+        pendingClipRetirements: this.pendingClipRetirements,
+        wrapScheduledStartsByUnwrappedStep: this.wrapScheduledStartsByUnwrappedStep,
         isPlaying: this.isPlaying,
         activeChannels: this.activeChannels,
         activeClips: this.activeClips,
@@ -5924,6 +5985,13 @@ class AudioEngine {
           this.activeClipSourceLanes = new Map();
           this.activeClipSourceChannels = new Map();
           this.activeClipChannelVolumes = new Map();
+          this.activeClipInstances = new Map();
+          this.scheduledClipTailBySlot = new Map();
+          this.audibleClipBySlot = new Map();
+          this.pendingSongLoopWrapsOrder = [];
+          this.pendingSongLoopWrapPlans = new Map();
+          this.pendingClipRetirements = [];
+          this.wrapScheduledStartsByUnwrappedStep = new Map();
           this.activeChannels = structuredClone(channels);
           this.activeClips = structuredClone(clips);
           // Song exports resolve pattern clips through the same stored pattern
@@ -6178,6 +6246,13 @@ class AudioEngine {
         this.activeClipSourceLanes = previous.activeClipSourceLanes;
         this.activeClipSourceChannels = previous.activeClipSourceChannels;
         this.activeClipChannelVolumes = previous.activeClipChannelVolumes;
+        this.activeClipInstances = previous.activeClipInstances;
+        this.scheduledClipTailBySlot = previous.scheduledClipTailBySlot;
+        this.audibleClipBySlot = previous.audibleClipBySlot;
+        this.pendingSongLoopWrapsOrder = previous.pendingSongLoopWrapsOrder;
+        this.pendingSongLoopWrapPlans = previous.pendingSongLoopWrapPlans;
+        this.pendingClipRetirements = previous.pendingClipRetirements;
+        this.wrapScheduledStartsByUnwrappedStep = previous.wrapScheduledStartsByUnwrappedStep;
         this.isPlaying = previous.isPlaying;
         this.activeChannels = previous.activeChannels;
         this.activeClips = previous.activeClips;
@@ -8149,6 +8224,14 @@ class AudioEngine {
       }
     }
 
+    if (
+      this.isPlaying
+      && this.activePlayMode === 'song'
+      && (update.channels || update.clips || update.playlistTracks)
+    ) {
+      this.reconcilePendingSongLoopWrapsForLiveStateEdit();
+    }
+
     // Phase 10H: any of these can change what a frozen channel's source is
     // (stale / valid again), whether it is audible, or where it is routed.
     if (this.isPlaying && (update.channels || update.clips || update.patterns || update.playlistTracks)) {
@@ -8330,6 +8413,7 @@ class AudioEngine {
       onStep: (step, bar, audioTime, absoluteStep) => {
         if (this.offlineRenderLeaseHeld || !this.isPlaying || this.playbackGeneration !== currentGeneration) return;
 
+        this.flushPendingClipRetirements(this.ctx?.currentTime ?? 0);
         this.currentStep = step;
         this.currentBar = bar;
         this.currentTransportAbsoluteStep = absoluteStep;
@@ -8349,12 +8433,25 @@ class AudioEngine {
       },
       onStateChange: (state) => {
         if (this.offlineRenderLeaseHeld || !this.isPlaying || this.playbackGeneration !== currentGeneration) return;
+        this.flushPendingClipRetirements(this.ctx?.currentTime ?? 0);
         this.transportStateCallback?.(state);
       },
       onSongEnd: () => {
         if (this.offlineRenderLeaseHeld || this.playbackGeneration !== currentGeneration) return;
         this.handleSongEnd();
-      }
+      },
+      onSongLoopWrapScheduled: (event) => {
+        if (this.offlineRenderLeaseHeld || !this.isPlaying || this.playbackGeneration !== currentGeneration) return;
+        this.handleSongLoopWrapScheduled(event);
+      },
+      onSongLoopBoundary: (event) => {
+        if (this.offlineRenderLeaseHeld || !this.isPlaying || this.playbackGeneration !== currentGeneration) return;
+        this.handleSongLoopBoundary(event);
+      },
+      onSongLoopWrapCancelled: (event) => {
+        if (this.offlineRenderLeaseHeld || this.playbackGeneration !== currentGeneration) return;
+        this.handleSongLoopWrapCancelled(event);
+      },
     });
 
     this.transport.start();
@@ -8481,20 +8578,20 @@ class AudioEngine {
     if (!this.isOfflineRendering) {
       this.midiOutputScheduler.cleanupAll(midiCleanupReason, this.activeChannels);
     }
+    const now = this.ctx?.currentTime ?? 0;
     for (const source of Array.from(this.activeClipSources)) {
-      try { source.stop(); } catch (_) { /* already inactive */ }
-      this.cleanupClipChannelVolume(source);
-      this.activeClipSources.delete(source);
+      this.retireClipSourceInstance(source, now);
     }
     this.activeClipSourceLanes.clear();
     this.activeClipSourceChannels?.clear();
     this.activeClipChannelVolumes?.clear();
+    this.resetSongLoopClipSeamState();
     this.stopAllFreezeSources();
 
-    const now = this.ctx?.currentTime;
+    const voiceStopNow = this.ctx?.currentTime;
     for (const [voiceId, voice] of this.activeVoices.entries()) {
       try {
-        voice.stop(now);
+        voice.stop(voiceStopNow);
       } catch (_) {
         // Continue stopping remaining voices even if one has already stopped.
       }
@@ -8538,23 +8635,19 @@ class AudioEngine {
 
   /** Silences one lane immediately: cancels that lane's in-flight clip audio only. */
   private stopActiveClipSourcesForLane(laneIndex: number): void {
+    const now = this.ctx?.currentTime ?? 0;
     for (const source of Array.from(this.activeClipSources)) {
       if (this.activeClipSourceLanes.get(source) !== laneIndex) continue;
-      try { source.stop(); } catch (_) { /* already inactive */ }
-      this.cleanupClipChannelVolume(source);
-      this.activeClipSources.delete(source);
-      this.activeClipSourceLanes.delete(source);
+      this.retireClipSourceInstance(source, now);
     }
   }
 
   /** Silences one channel's in-flight playlist audio clips immediately. */
   private stopActiveClipSourcesForChannel(channelId: string): void {
+    const now = this.ctx?.currentTime ?? 0;
     for (const source of Array.from(this.activeClipSources)) {
       if (this.activeClipSourceChannels?.get(source) !== channelId) continue;
-      try { source.stop(); } catch (_) { /* already inactive */ }
-      this.cleanupClipChannelVolume(source);
-      this.activeClipSources.delete(source);
-      this.activeClipSourceLanes.delete(source);
+      this.retireClipSourceInstance(source, now);
     }
   }
 
@@ -8870,6 +8963,10 @@ class AudioEngine {
               !this.isClipTakeInactive(clip) &&
               this.isAudioClipChannelAudible(clip)
             ) {
+              const slotKey = this.resolveClipSeamSlotKey(clip);
+              if (this.consumeWrapHandledClipStart(this.currentTransportAbsoluteStep, slotKey)) {
+                return;
+              }
               this.playAudioClipWithFades(clip, now + onsetOffsetSteps * secondsPerStep);
             }
           }
@@ -8948,12 +9045,15 @@ class AudioEngine {
     segments: readonly TakeCompSegment[],
     startTime: number,
     positionOffsetSeconds: number,
+    seamContext?: ClipSeamScheduleContext,
   ): void {
     const safeBpm = Number.isFinite(this.bpm) && this.bpm > 0 ? this.bpm : 120;
     const secondsPerBar = this.secondsPerBarAt(safeBpm);
     const stepsBar = this.currentStepsPerBar;
     if (!(secondsPerBar > 0)) return;
     const elapsedBars = Math.max(0, positionOffsetSeconds) / secondsPerBar;
+    const slotKey = seamContext?.slotKey ?? this.resolveClipSeamSlotKey(clip);
+    const collector = seamContext?.collector ?? (!this.isOfflineRendering ? [] : undefined);
 
     for (const segment of segments) {
       // Seeking: only the segment the playhead is inside sounds, and it starts
@@ -8974,6 +9074,7 @@ class AudioEngine {
       if (!(remainingBars > 0)) continue;
 
       const crossfadeInBars = Math.max(0, segment.fadeInBars - consumedBars);
+      const startsAtSeamBoundary = Math.abs(segmentStartTime - startTime) <= 1e-6;
       const segmentClip: PlaylistClip = {
         ...clip,
         startBar: clip.startBar + segment.startBar + consumedBars,
@@ -8987,6 +9088,17 @@ class AudioEngine {
         fadeOutBars: segment.usesClipFadeOut ? clip.fadeOutBars ?? 0 : 0,
       };
 
+      const segmentSeamContext: ClipSeamScheduleContext | undefined = seamContext || collector
+        ? {
+            originWrapId: seamContext?.originWrapId ?? null,
+            slotKey,
+            seamFadeInSec: startsAtSeamBoundary ? seamContext?.seamFadeInSec : 0,
+            fadeInHandledBySeam: startsAtSeamBoundary ? seamContext?.fadeInHandledBySeam : false,
+            isCompSegment: true,
+            collector,
+          }
+        : undefined;
+
       this.scheduleClipSource(
         segmentClip,
         segmentStartTime,
@@ -8995,7 +9107,13 @@ class AudioEngine {
           fadeInSec: segment.usesClipFadeIn ? undefined : crossfadeInBars * secondsPerBar,
           fadeOutSec: segment.usesClipFadeOut ? undefined : segment.fadeOutBars * secondsPerBar,
         },
+        segmentSeamContext,
       );
+    }
+
+    if (!seamContext?.collector && collector && collector.length > 0 && !this.isOfflineRendering) {
+      this.scheduledClipTailBySlot.set(slotKey, collector);
+      this.audibleClipBySlot.set(slotKey, collector);
     }
   }
 
@@ -9008,13 +9126,18 @@ class AudioEngine {
    * Phase 10A: a clip that belongs to a take group carrying comp regions is
    * scheduled as its segments instead of as one whole source.
    */
-  private playAudioClipWithFades(clip: PlaylistClip, startTime: number, positionOffsetSeconds = 0) {
+  private playAudioClipWithFades(
+    clip: PlaylistClip,
+    startTime: number,
+    positionOffsetSeconds = 0,
+    seamContext?: ClipSeamScheduleContext,
+  ) {
     const compSegments = this.resolveCompSegmentsForClip(clip);
     if (compSegments) {
-      this.scheduleCompClipSegments(clip, compSegments, startTime, positionOffsetSeconds);
+      this.scheduleCompClipSegments(clip, compSegments, startTime, positionOffsetSeconds, seamContext);
       return;
     }
-    this.scheduleClipSource(clip, startTime, positionOffsetSeconds);
+    this.scheduleClipSource(clip, startTime, positionOffsetSeconds, undefined, seamContext);
   }
 
   /**
@@ -9031,6 +9154,7 @@ class AudioEngine {
     startTime: number,
     positionOffsetSeconds = 0,
     envelope?: { fadeInSec?: number; fadeOutSec?: number },
+    seamContext?: ClipSeamScheduleContext,
   ) {
     if (!this.ctx) return;
     if (!this.isAudioClipChannelAudible(clip)) return;
@@ -9086,15 +9210,22 @@ class AudioEngine {
     // Safe fade envelope calculation: in and out cannot invert or exceed half duration
     const maxFade = effectiveDuration / 2;
     const secondsPerBar = this.secondsPerBarAt(safeBpm);
+    const rawClipFadeInSec = Math.max(0, (clip.fadeInBars || 0) * secondsPerBar);
+    const adjustedClipFadeInSec =
+      seamContext?.originWrapId !== null && seamContext?.originWrapId !== undefined && elapsedTimelineSec > 0
+        ? Math.max(0, rawClipFadeInSec - elapsedTimelineSec)
+        : rawClipFadeInSec;
     const requestedFadeIn = envelope?.fadeInSec !== undefined
       ? Math.max(0, envelope.fadeInSec)
-      : Math.max(0, (clip.fadeInBars || 0) * secondsPerBar);
+      : adjustedClipFadeInSec;
     const requestedFadeOut = envelope?.fadeOutSec !== undefined
       ? Math.max(0, envelope.fadeOutSec)
       : Math.max(0, (clip.fadeOutBars || 0) * secondsPerBar);
 
     const minMicroFade = Math.min(0.002, maxFade);
-    const fadeInSec = Math.min(maxFade, requestedFadeIn > 0 ? requestedFadeIn : minMicroFade);
+    const fadeInSec = seamContext?.fadeInHandledBySeam && !(requestedFadeIn > 0)
+      ? 0
+      : Math.min(maxFade, requestedFadeIn > 0 ? requestedFadeIn : minMicroFade);
     const fadeOutSec = Math.min(maxFade, requestedFadeOut > 0 ? requestedFadeOut : minMicroFade);
     // Phase 10A: a comp crossfade is an equal-power blend, so each side of the
     // seam follows sin/cos instead of the clip fade's exponential dB ramp.
@@ -9155,18 +9286,33 @@ class AudioEngine {
     }
 
     source.connect(gainNode);
+    const seamGainNode = !this.isOfflineRendering && typeof this.ctx.createGain === 'function'
+      ? this.ctx.createGain()
+      : null;
+    let activeRamp = STEADY_UNITY_SEAM_RAMP;
+    if (seamGainNode) {
+      if (seamContext?.seamFadeInSec && seamContext.seamFadeInSec >= MIN_SONG_LOOP_SEAM_FADE_SECONDS) {
+        activeRamp = scheduleSeamFadeIn(seamGainNode.gain, startTime, seamContext.seamFadeInSec);
+      } else {
+        this.applyGainToNode(seamGainNode, 1, startTime);
+      }
+      gainNode.connect(seamGainNode);
+    }
+    const postEnvelopeNode: AudioNode = seamGainNode ?? gainNode;
+
     const mixer = this.getOrCreateMixerChannel(mixerTrackId);
     const clipDestination = clipChannel
       ? this.getOrCreateChannelPanner(clipChannel, startTime)
       : null;
 
+    let clipTrimGainNode: GainNode | null = null;
     if (clipChannel && typeof this.ctx.createGain === 'function') {
-      const clipTrimGain = this.ctx.createGain();
+      clipTrimGainNode = this.ctx.createGain();
       if (baseGain <= 1e-4) {
-        this.applyGainToNode(clipTrimGain, 0, startTime);
+        this.applyGainToNode(clipTrimGainNode, 0, startTime);
       }
-      gainNode.connect(clipTrimGain);
-      clipTrimGain.connect(clipDestination ?? mixer.input);
+      postEnvelopeNode.connect(clipTrimGainNode);
+      clipTrimGainNode.connect(clipDestination ?? mixer.input);
       if (!this.activeClipSourceChannels) {
         this.activeClipSourceChannels = new Map();
       }
@@ -9177,10 +9323,10 @@ class AudioEngine {
       this.activeClipChannelVolumes.set(source, {
         channelId: clipChannel.id,
         baseVolume: effectiveBaseVolume,
-        gainNode: clipTrimGain,
+        gainNode: clipTrimGainNode,
       });
     } else {
-      gainNode.connect(clipDestination ?? mixer.input);
+      postEnvelopeNode.connect(clipDestination ?? mixer.input);
     }
 
     source.start(startTime, bufferOffsetSec, actualDurationBufferSec);
@@ -9189,14 +9335,584 @@ class AudioEngine {
     // Keep the take's playlist audio under transport control: pause, seek and
     // stop cancel it instead of letting it keep playing as zombie audio.
     this.activeClipSources.add(source);
-    if (Number.isFinite(clip.trackIndex)) {
-      this.activeClipSourceLanes.set(source, Math.floor(clip.trackIndex));
+    const laneIndex = Number.isFinite(clip.trackIndex) ? Math.floor(clip.trackIndex) : null;
+    if (laneIndex !== null) {
+      this.activeClipSourceLanes.set(source, laneIndex);
+    }
+    if (!this.isOfflineRendering) {
+      const slotKey = seamContext?.slotKey ?? this.resolveClipSeamSlotKey(clip);
+      const instance: SongLoopClipInstance = {
+        instanceId: this.nextClipInstanceId++,
+        source,
+        clipId: slotKey,
+        trackIndex: laneIndex,
+        channelId: clipChannel?.id ?? clip.channelId ?? null,
+        startAudioTime: startTime,
+        naturalEndAudioTime: startTime + effectiveDuration,
+        effectivePlaybackRate: rate,
+        clipGainNode: gainNode,
+        seamGainNode,
+        clipTrimGainNode,
+        originWrapId: seamContext?.originWrapId ?? null,
+        isCompSegment: Boolean(seamContext?.isCompSegment),
+        claimedByWrapId: null,
+        activeRamp,
+        retireAtAudioTime: Number.POSITIVE_INFINITY,
+        retired: false,
+      };
+      this.activeClipInstances.set(source, instance);
+      if (seamContext?.collector) {
+        seamContext.collector.push(instance);
+      } else {
+        this.scheduledClipTailBySlot.set(slotKey, [instance]);
+        this.audibleClipBySlot.set(slotKey, [instance]);
+      }
     }
     source.addEventListener('ended', () => {
-      this.cleanupClipChannelVolume(source);
-      this.activeClipSources.delete(source);
-      this.activeClipSourceLanes.delete(source);
+      this.retireClipSourceInstance(source, this.ctx?.currentTime ?? 0, true);
     }, { once: true });
+  }
+
+  private resolveClipSeamSlotKey(clip: PlaylistClip): string {
+    return clip.id || `__clip_${Math.floor(clip.trackIndex)}_${clip.startBar}_${clip.audioBufferId ?? ''}`;
+  }
+
+  private previewClipEffectiveDuration(clip: PlaylistClip, positionOffsetSeconds: number): number {
+    const buf = clip.audioBufferId ? this.sampleBuffers.get(clip.audioBufferId) : null;
+    if (!buf || !Number.isFinite(clip.lengthBars) || clip.lengthBars <= 0) return 0;
+    const safeBpm = Number.isFinite(this.bpm) && this.bpm > 0 ? this.bpm : 120;
+    const secondsPerStep = beatsToSeconds(stepsToBeats(1), safeBpm);
+    const clipDurationSec = clip.lengthBars * this.secondsPerBarAt(safeBpm);
+    if (!Number.isFinite(clipDurationSec) || clipDurationSec <= MIN_SONG_LOOP_SEAM_FADE_SECONDS) return 0;
+    const rate = Number.isFinite(clip.timeStretchRate) && (clip.timeStretchRate ?? 1) > 0
+      ? (clip.timeStretchRate ?? 1)
+      : 1;
+    const trimOffsetTimelineSec = Math.max(0, (clip.offsetSteps || 0) * secondsPerStep);
+    const elapsedTimelineSec = Math.max(0, positionOffsetSeconds);
+    const bufferOffsetSec = (trimOffsetTimelineSec + elapsedTimelineSec) * rate;
+    if (!Number.isFinite(bufferOffsetSec) || bufferOffsetSec >= buf.duration) return 0;
+    const remainingTimelineSec = clipDurationSec - elapsedTimelineSec;
+    if (!Number.isFinite(remainingTimelineSec) || remainingTimelineSec <= MIN_SONG_LOOP_SEAM_FADE_SECONDS) return 0;
+    const actualDurationBufferSec = Math.min(buf.duration - bufferOffsetSec, remainingTimelineSec * rate);
+    if (!Number.isFinite(actualDurationBufferSec) || actualDurationBufferSec <= 0) return 0;
+    const effectiveDuration = actualDurationBufferSec / rate;
+    return Number.isFinite(effectiveDuration) && effectiveDuration > MIN_SONG_LOOP_SEAM_FADE_SECONDS
+      ? effectiveDuration
+      : 0;
+  }
+
+  private consumeWrapHandledClipStart(unwrappedStep: number | undefined, slotKey: string): boolean {
+    if (unwrappedStep === undefined || this.isOfflineRendering) return false;
+    const entry = this.wrapScheduledStartsByUnwrappedStep.get(unwrappedStep);
+    if (!entry || !entry.clipIds.has(slotKey)) return false;
+    entry.clipIds.delete(slotKey);
+    if (entry.clipIds.size === 0) {
+      this.wrapScheduledStartsByUnwrappedStep.delete(unwrappedStep);
+    }
+    return true;
+  }
+
+  private removeInstanceFromSlotMap(
+    slotMap: Map<string, SongLoopClipInstance[]>,
+    instance: SongLoopClipInstance,
+  ): void {
+    const existing = slotMap.get(instance.clipId);
+    if (!existing) return;
+    const filtered = existing.filter(candidate => candidate !== instance);
+    if (filtered.length === 0) {
+      slotMap.delete(instance.clipId);
+    } else if (filtered.length !== existing.length) {
+      slotMap.set(instance.clipId, filtered);
+    }
+  }
+
+  private retireClipSourceInstance(
+    source: AudioBufferSourceNode,
+    now: number,
+    fromEndedEvent = false,
+  ): void {
+    const instance = this.activeClipInstances.get(source);
+    if (!fromEndedEvent) {
+      try { source.stop(); } catch (_) { /* already inactive */ }
+    }
+    this.cleanupClipChannelVolume(source);
+    this.activeClipSources.delete(source);
+    this.activeClipSourceLanes.delete(source);
+    if (!instance) return;
+
+    this.activeClipInstances.delete(source);
+    if (!instance.retired) {
+      instance.retired = true;
+      if (instance.seamGainNode) {
+        const seamParam = instance.seamGainNode.gain as Partial<AudioParam> | undefined;
+        if (typeof seamParam?.cancelScheduledValues === 'function') {
+          try { seamParam.cancelScheduledValues(0); } catch (_) {}
+        }
+        this.applyGainToNode(instance.seamGainNode, 0, now);
+        try { instance.seamGainNode.disconnect?.(); } catch (_) {}
+      }
+      try { instance.clipTrimGainNode?.disconnect?.(); } catch (_) {}
+      try { instance.clipGainNode.disconnect?.(); } catch (_) {}
+      try { source.disconnect?.(); } catch (_) {}
+    }
+
+    for (let i = this.pendingClipRetirements.length - 1; i >= 0; i -= 1) {
+      if (this.pendingClipRetirements[i].instance === instance) {
+        this.pendingClipRetirements.splice(i, 1);
+      }
+    }
+    this.removeInstanceFromSlotMap(this.scheduledClipTailBySlot, instance);
+    this.removeInstanceFromSlotMap(this.audibleClipBySlot, instance);
+  }
+
+  private flushPendingClipRetirements(now: number): void {
+    if (!this.pendingClipRetirements.length) return;
+    for (let i = this.pendingClipRetirements.length - 1; i >= 0; i -= 1) {
+      const pending = this.pendingClipRetirements[i];
+      if (now >= pending.retireAtAudioTime - 1e-6) {
+        this.pendingClipRetirements.splice(i, 1);
+        this.retireClipSourceInstance(pending.instance.source, now);
+      }
+    }
+  }
+
+  private resetSongLoopClipSeamState(): void {
+    this.activeClipInstances.clear();
+    this.scheduledClipTailBySlot.clear();
+    this.audibleClipBySlot.clear();
+    this.pendingSongLoopWrapsOrder = [];
+    this.pendingSongLoopWrapPlans.clear();
+    this.pendingClipRetirements = [];
+    this.wrapScheduledStartsByUnwrappedStep.clear();
+  }
+
+  private handleSongLoopWrapScheduled(event: SongLoopWrapEvent): void {
+    if (!this.ctx || this.activePlayMode !== 'song') return;
+    if (this.pendingSongLoopWrapPlans.has(event.wrapId)) return;
+
+    const now = this.ctx.currentTime;
+    this.flushPendingClipRetirements(now);
+
+    const safeBpm = Number.isFinite(this.bpm) && this.bpm > 0 ? this.bpm : 120;
+    const secondsPerStep = beatsToSeconds(stepsToBeats(1), safeBpm);
+    const secondsPerBar = this.secondsPerBarAt(safeBpm);
+    const stepsBar = this.currentStepsPerBar;
+    const wrapAudioTime = event.wrapAudioTime;
+    const loopStartStep = event.loopStartStep;
+    const loopDurationSec = (event.loopEndStep - event.loopStartStep) * secondsPerStep;
+    if (!(loopDurationSec > 0) || !(secondsPerBar > 0)) return;
+
+    // 1. Gather latest scheduled unclaimed instances from `scheduledClipTailBySlot` grouped by lane.
+    const tailByLane = new Map<number, Array<{ slotKey: string; instance: SongLoopClipInstance }>>();
+    for (const [slotKey, instances] of this.scheduledClipTailBySlot.entries()) {
+      for (const instance of instances) {
+        if (instance.retired || instance.claimedByWrapId !== null || instance.originWrapId === event.wrapId) continue;
+        const lane = instance.trackIndex !== null && Number.isFinite(instance.trackIndex)
+          ? Math.floor(instance.trackIndex)
+          : 0;
+        let bucket = tailByLane.get(lane);
+        if (!bucket) {
+          bucket = [];
+          tailByLane.set(lane, bucket);
+        }
+        bucket.push({ slotKey, instance });
+      }
+    }
+
+    // 2. Gather audible incoming Playlist audio clips spanning or starting at `loopStartStep`, grouped by lane.
+    interface IncomingWrapClipSpec {
+      readonly clip: PlaylistClip;
+      readonly slotKey: string;
+      readonly clipStartStep: number;
+      readonly positionOffsetSeconds: number;
+      readonly firstAudibleDurationSec: number;
+    }
+    const incomingByLane = new Map<number, IncomingWrapClipSpec[]>();
+    for (const clip of this.activeClips) {
+      if (clip.type !== 'audio' || clip.mute) continue;
+      if (this.isPlaylistLaneMuted(clip)) continue;
+      if (this.isClipTakeInactive(clip)) continue;
+      if (!this.isAudioClipChannelAudible(clip)) continue;
+      if (!Number.isFinite(clip.startBar) || !Number.isFinite(clip.lengthBars) || clip.lengthBars <= 0) continue;
+
+      const clipStartStep = clip.startBar * stepsBar;
+      const clipEndStep = clipStartStep + clip.lengthBars * stepsBar;
+      if (clipStartStep > loopStartStep + 1e-6 || clipEndStep <= loopStartStep + 1e-6) continue;
+
+      const positionOffsetSeconds = Math.max(0, (loopStartStep - clipStartStep) * secondsPerStep);
+      const compSegments = this.resolveCompSegmentsForClip(clip);
+      let firstAudibleDurationSec = 0;
+
+      if (compSegments) {
+        const elapsedBars = positionOffsetSeconds / secondsPerBar;
+        if (compSegments.length === 0) continue;
+        if (elapsedBars <= 1e-6) {
+          for (const segment of compSegments) {
+            if (segment.startBar <= 1e-6 && segment.endBar > 1e-6) {
+              const segClip: PlaylistClip = {
+                ...clip,
+                startBar: clip.startBar + segment.startBar,
+                lengthBars: segment.endBar - segment.startBar,
+                offsetSteps: (clip.offsetSteps || 0) + segment.startBar * stepsBar,
+              };
+              firstAudibleDurationSec = Math.max(
+                firstAudibleDurationSec,
+                this.previewClipEffectiveDuration(segClip, 0),
+              );
+            }
+          }
+        } else {
+          // Deferred mid-group phrase-comped wrap: preserve scheduleCompClipSegments(elapsedBars > 0)
+          // semantics by previewing only the spanning segment.
+          for (const segment of compSegments) {
+            if (elapsedBars >= segment.startBar && elapsedBars < segment.endBar) {
+              const consumedBars = Math.max(0, elapsedBars - segment.startBar);
+              const segClip: PlaylistClip = {
+                ...clip,
+                startBar: clip.startBar + segment.startBar + consumedBars,
+                lengthBars: segment.endBar - segment.startBar - consumedBars,
+                offsetSteps: (clip.offsetSteps || 0) + (segment.startBar + consumedBars) * stepsBar,
+              };
+              firstAudibleDurationSec = this.previewClipEffectiveDuration(segClip, 0);
+              break;
+            }
+          }
+          if (firstAudibleDurationSec <= MIN_SONG_LOOP_SEAM_FADE_SECONDS) continue;
+        }
+      } else {
+        firstAudibleDurationSec = this.previewClipEffectiveDuration(clip, positionOffsetSeconds);
+        if (firstAudibleDurationSec <= MIN_SONG_LOOP_SEAM_FADE_SECONDS) continue;
+      }
+
+      const lane = Number.isFinite(clip.trackIndex) ? Math.floor(clip.trackIndex) : 0;
+      let laneSpecs = incomingByLane.get(lane);
+      if (!laneSpecs) {
+        laneSpecs = [];
+        incomingByLane.set(lane, laneSpecs);
+      }
+      laneSpecs.push({
+        clip,
+        slotKey: this.resolveClipSeamSlotKey(clip),
+        clipStartStep,
+        positionOffsetSeconds,
+        firstAudibleDurationSec,
+      });
+    }
+
+    const incomingInstances: SongLoopClipInstance[] = [];
+    const outgoingRetirements: Array<{ readonly instance: SongLoopClipInstance; readonly retireAtAudioTime: number }> = [];
+    const previousTailSlots = new Map<string, SongLoopClipInstance[] | undefined>();
+    const snapshotTailSlot = (slotKey: string) => {
+      if (previousTailSlots.has(slotKey)) return;
+      const existing = this.scheduledClipTailBySlot.get(slotKey);
+      previousTailSlots.set(slotKey, existing ? existing.slice() : undefined);
+    };
+    const handledClipIdsAtLoopStart = new Set<string>();
+
+    const allLanes = new Set<number>([...tailByLane.keys(), ...incomingByLane.keys()]);
+    for (const lane of allLanes) {
+      const laneTail = tailByLane.get(lane) ?? [];
+      const laneIncoming = incomingByLane.get(lane) ?? [];
+
+      const outgoingAcrossW = laneTail.filter(
+        item =>
+          item.instance.startAudioTime < wrapAudioTime - 1e-6
+          && item.instance.naturalEndAudioTime > wrapAudioTime + MIN_SONG_LOOP_SEAM_FADE_SECONDS,
+      );
+      const postWrapFuture = laneTail.filter(
+        item => item.instance.startAudioTime >= wrapAudioTime - 1e-6,
+      );
+      const incomingAtW = laneIncoming.filter(
+        spec => spec.firstAudibleDurationSec > MIN_SONG_LOOP_SEAM_FADE_SECONDS,
+      );
+
+      let fadeDuration = 0;
+      if (outgoingAcrossW.length > 0 && incomingAtW.length > 0) {
+        fadeDuration = computeLaneCrossfadeDuration({
+          loopDurationSeconds: loopDurationSec,
+          outgoingRemainingSeconds: outgoingAcrossW.map(
+            item => item.instance.naturalEndAudioTime - wrapAudioTime,
+          ),
+          incomingEffectiveDurations: incomingAtW.map(spec => spec.firstAudibleDurationSec),
+        });
+
+        for (const item of outgoingAcrossW) {
+          snapshotTailSlot(item.slotKey);
+          if (fadeDuration > 0 && item.instance.seamGainNode) {
+            item.instance.activeRamp = scheduleSeamFadeOut(
+              item.instance.seamGainNode.gain,
+              item.instance.activeRamp,
+              wrapAudioTime,
+              fadeDuration,
+              now,
+            );
+          }
+          item.instance.claimedByWrapId = event.wrapId;
+          outgoingRetirements.push({
+            instance: item.instance,
+            retireAtAudioTime: wrapAudioTime + fadeDuration + SONG_LOOP_SEAM_RETIRE_MARGIN_SECONDS,
+          });
+          this.removeInstanceFromSlotMap(this.scheduledClipTailBySlot, item.instance);
+        }
+      } else if (outgoingAcrossW.length > 0 && incomingAtW.length === 0) {
+        fadeDuration = computeLaneSilentTargetFadeDuration({
+          loopDurationSeconds: loopDurationSec,
+          outgoingPreBoundaryDurations: outgoingAcrossW.map(item =>
+            Math.max(0, wrapAudioTime - Math.max(now, item.instance.startAudioTime)),
+          ),
+        });
+
+        for (const item of outgoingAcrossW) {
+          snapshotTailSlot(item.slotKey);
+          if (fadeDuration > 0 && item.instance.seamGainNode) {
+            const fadeStart = Math.max(now, wrapAudioTime - fadeDuration);
+            const effectiveFadeDur = Math.max(MIN_SONG_LOOP_SEAM_FADE_SECONDS, wrapAudioTime - fadeStart);
+            item.instance.activeRamp = scheduleSeamFadeOut(
+              item.instance.seamGainNode.gain,
+              item.instance.activeRamp,
+              fadeStart,
+              effectiveFadeDur,
+              now,
+            );
+          }
+          item.instance.claimedByWrapId = event.wrapId;
+          outgoingRetirements.push({
+            instance: item.instance,
+            retireAtAudioTime: wrapAudioTime + SONG_LOOP_SEAM_RETIRE_MARGIN_SECONDS,
+          });
+          this.removeInstanceFromSlotMap(this.scheduledClipTailBySlot, item.instance);
+        }
+      }
+
+      for (const item of postWrapFuture) {
+        snapshotTailSlot(item.slotKey);
+        item.instance.claimedByWrapId = event.wrapId;
+        outgoingRetirements.push({
+          instance: item.instance,
+          retireAtAudioTime: wrapAudioTime,
+        });
+        this.removeInstanceFromSlotMap(this.scheduledClipTailBySlot, item.instance);
+      }
+
+      for (const spec of laneIncoming) {
+        snapshotTailSlot(spec.slotKey);
+        const collector: SongLoopClipInstance[] = [];
+        const hasAudioAtW = spec.firstAudibleDurationSec > MIN_SONG_LOOP_SEAM_FADE_SECONDS;
+        this.playAudioClipWithFades(spec.clip, wrapAudioTime, spec.positionOffsetSeconds, {
+          originWrapId: event.wrapId,
+          slotKey: spec.slotKey,
+          seamFadeInSec: hasAudioAtW ? fadeDuration : 0,
+          fadeInHandledBySeam: fadeDuration > 0 && hasAudioAtW,
+          collector,
+        });
+        if (collector.length > 0) {
+          this.scheduledClipTailBySlot.set(spec.slotKey, collector);
+          incomingInstances.push(...collector);
+        }
+        if (Math.abs(spec.clipStartStep - loopStartStep) <= 1e-6) {
+          handledClipIdsAtLoopStart.add(spec.slotKey);
+        }
+      }
+    }
+
+    if (handledClipIdsAtLoopStart.size > 0) {
+      this.wrapScheduledStartsByUnwrappedStep.set(event.unwrappedStep, {
+        wrapId: event.wrapId,
+        clipIds: handledClipIdsAtLoopStart,
+      });
+    }
+
+    const plan: PendingSongLoopWrapPlan = {
+      event,
+      incomingInstances,
+      outgoingRetirements,
+      previousTailSlots,
+    };
+    this.pendingSongLoopWrapPlans.set(event.wrapId, plan);
+    this.pendingSongLoopWrapsOrder.push(event);
+  }
+
+  private handleSongLoopBoundary(event: SongLoopWrapEvent): void {
+    const orderIdx = this.pendingSongLoopWrapsOrder.findIndex(item => item.wrapId === event.wrapId);
+    if (orderIdx !== -1) {
+      this.pendingSongLoopWrapsOrder.splice(orderIdx, 1);
+    }
+    const plan = this.pendingSongLoopWrapPlans.get(event.wrapId);
+    this.pendingSongLoopWrapPlans.delete(event.wrapId);
+
+    for (const [unwrappedStep, handled] of this.wrapScheduledStartsByUnwrappedStep.entries()) {
+      if (unwrappedStep < event.unwrappedStep && handled.wrapId !== event.wrapId) {
+        this.wrapScheduledStartsByUnwrappedStep.delete(unwrappedStep);
+      }
+    }
+
+    const now = this.ctx?.currentTime ?? event.wrapAudioTime;
+    if (plan) {
+      const groupedIncoming = new Map<string, SongLoopClipInstance[]>();
+      for (const inst of plan.incomingInstances) {
+        if (inst.retired) continue;
+        let list = groupedIncoming.get(inst.clipId);
+        if (!list) {
+          list = [];
+          groupedIncoming.set(inst.clipId, list);
+        }
+        list.push(inst);
+      }
+      for (const [slotKey, list] of groupedIncoming.entries()) {
+        this.audibleClipBySlot.set(slotKey, list);
+      }
+
+      for (const outgoing of plan.outgoingRetirements) {
+        if (outgoing.instance.retired) continue;
+        outgoing.instance.retireAtAudioTime = outgoing.retireAtAudioTime;
+        this.pendingClipRetirements.push({
+          instance: outgoing.instance,
+          retireAtAudioTime: outgoing.retireAtAudioTime,
+        });
+      }
+    }
+
+    this.flushPendingClipRetirements(now);
+  }
+
+  private cancelSongLoopWrapInternal(wrapId: number, now: number): void {
+    const orderIdx = this.pendingSongLoopWrapsOrder.findIndex(item => item.wrapId === wrapId);
+    if (orderIdx !== -1) {
+      this.pendingSongLoopWrapsOrder.splice(orderIdx, 1);
+    }
+    const plan = this.pendingSongLoopWrapPlans.get(wrapId);
+    this.pendingSongLoopWrapPlans.delete(wrapId);
+
+    for (const [unwrappedStep, handled] of this.wrapScheduledStartsByUnwrappedStep.entries()) {
+      if (handled.wrapId === wrapId) {
+        this.wrapScheduledStartsByUnwrappedStep.delete(unwrappedStep);
+      }
+    }
+
+    if (!plan) return;
+
+    // 1. Cancel and immediately disconnect/mute all unused future incoming instances.
+    for (const incoming of plan.incomingInstances) {
+      this.retireClipSourceInstance(incoming.source, now);
+    }
+
+    // 2. Restore outgoing instances claimed by this wrap and cancel any active/scheduled seam fade.
+    for (const outgoing of plan.outgoingRetirements) {
+      const inst = outgoing.instance;
+      if (inst.claimedByWrapId === wrapId) {
+        inst.claimedByWrapId = null;
+      }
+      if (!inst.retired && inst.seamGainNode) {
+        inst.activeRamp = cancelSeamFadeToUnity(inst.seamGainNode.gain, inst.activeRamp, now);
+      }
+    }
+
+    // 3. Restore `scheduledClipTailBySlot` cleanly even if wraps are cancelled out of order.
+    for (const [slotKey, prevValue] of plan.previousTailSlots.entries()) {
+      const survivingPrev = prevValue?.filter(inst => !inst.retired);
+      const nextValue = survivingPrev && survivingPrev.length > 0 ? survivingPrev : undefined;
+
+      // Check if a later still-pending wrap already took ownership of `slotKey`; if so,
+      // re-link that later wrap's `previousTailSlots` entry rather than overwriting the current head.
+      let handedToLaterWrap = false;
+      for (let i = orderIdx; i < this.pendingSongLoopWrapsOrder.length; i += 1) {
+        const laterPlan = this.pendingSongLoopWrapPlans.get(this.pendingSongLoopWrapsOrder[i].wrapId);
+        if (laterPlan && laterPlan.previousTailSlots.has(slotKey)) {
+          laterPlan.previousTailSlots.set(slotKey, nextValue);
+          handedToLaterWrap = true;
+          break;
+        }
+      }
+      if (!handedToLaterWrap) {
+        if (nextValue) {
+          this.scheduledClipTailBySlot.set(slotKey, nextValue);
+        } else {
+          this.scheduledClipTailBySlot.delete(slotKey);
+        }
+      }
+    }
+  }
+
+  private handleSongLoopWrapCancelled(event: SongLoopWrapCancelledEvent): void {
+    const now = this.ctx?.currentTime ?? 0;
+    this.cancelSongLoopWrapInternal(event.wrapId, now);
+    this.flushPendingClipRetirements(now);
+  }
+
+  private reconcilePendingSongLoopWrapsForLiveStateEdit(): void {
+    if (!this.ctx || !this.isPlaying || this.activePlayMode !== 'song') return;
+    if (this.pendingSongLoopWrapsOrder.length === 0) return;
+
+    const now = this.ctx.currentTime;
+    // Flush any boundary whose audio time already elapsed before re-planning remaining future wraps.
+    while (
+      this.pendingSongLoopWrapsOrder.length > 0
+      && this.pendingSongLoopWrapsOrder[0].wrapAudioTime <= now + 1e-12
+    ) {
+      this.handleSongLoopBoundary(this.pendingSongLoopWrapsOrder[0]);
+    }
+
+    const futureWraps = this.pendingSongLoopWrapsOrder.slice();
+    if (futureWraps.length === 0) return;
+
+    for (let i = futureWraps.length - 1; i >= 0; i -= 1) {
+      this.cancelSongLoopWrapInternal(futureWraps[i].wrapId, now);
+    }
+    for (const wrapEvent of futureWraps) {
+      this.handleSongLoopWrapScheduled(wrapEvent);
+    }
+  }
+
+  /**
+   * Read-only diagnostic metrics for Stage 2 lookahead/retention verification.
+   */
+  public getSongLoopSeamMetrics(): SongLoopSeamMetrics {
+    const now = this.ctx?.currentTime ?? 0;
+    let audibleInstances = 0;
+    let futureInstances = 0;
+    const retiringSet = new Set<SongLoopClipInstance>(
+      this.pendingClipRetirements.map(entry => entry.instance),
+    );
+    const activeSlotSet = new Set<string>();
+
+    for (const instance of this.activeClipInstances.values()) {
+      if (instance.retired) continue;
+      activeSlotSet.add(instance.clipId);
+      if (instance.startAudioTime > now + 1e-9) {
+        futureInstances += 1;
+      } else if (!retiringSet.has(instance) && now < instance.naturalEndAudioTime) {
+        audibleInstances += 1;
+      }
+    }
+
+    const safeBpm = Number.isFinite(this.bpm) && this.bpm > 0 ? this.bpm : 120;
+    const stepDurationSeconds = beatsToSeconds(stepsToBeats(1), safeBpm);
+    const songLoop = this.resolveSongLoopStepRange();
+    const lookAheadSeconds =
+      (this.transport as unknown as { lookAheadSeconds?: number } | null)?.lookAheadSeconds
+      ?? DEFAULT_TRANSPORT_LOOKAHEAD_SECONDS;
+    const loopDurationSeconds = songLoop
+      ? (songLoop.endStep - songLoop.startStep) * stepDurationSeconds
+      : 0;
+    const lookaheadWrapBound = loopDurationSeconds > 0
+      ? computeLookaheadPendingWrapBound(lookAheadSeconds, stepDurationSeconds, loopDurationSeconds)
+      : 0;
+    const audibleSlotCount = Math.max(this.audibleClipBySlot.size, activeSlotSet.size);
+
+    return {
+      connectedInstances: this.activeClipInstances.size,
+      audibleInstances,
+      futureInstances,
+      retiringInstances: this.pendingClipRetirements.length,
+      pendingWrapCount: this.pendingSongLoopWrapPlans.size,
+      scheduledTailSlotCount: this.scheduledClipTailBySlot.size,
+      audibleSlotCount,
+      lookaheadWrapBound,
+      conservativeConnectedBound: computeConservativeConnectedInstanceBound(
+        lookaheadWrapBound,
+        audibleSlotCount,
+      ),
+    };
   }
 
   /** Render a whole-pattern lane's actual window, before the shared master stage.
