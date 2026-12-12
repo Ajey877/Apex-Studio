@@ -287,7 +287,16 @@ export function scheduleSeamFadeOut(
     const gNow = Math.max(0, Math.min(1, evaluateSeamGainAt(currentRamp, safeNow)));
     const maybeHoldParam = param as AudioParamWithOptionalCancelHold;
     if (typeof maybeHoldParam.cancelAndHoldAtTime === 'function') {
-      maybeHoldParam.cancelAndHoldAtTime(safeNow);
+      if (safeNow > currentRamp.startTime + 1e-9) {
+        maybeHoldParam.cancelAndHoldAtTime(safeNow);
+      } else {
+        // `cancelSeamFadeToUnity` already inserted the hold anchor at `currentRamp.startTime`
+        // (`=== safeNow`). Calling `cancelAndHoldAtTime(safeNow)` a second time at that exact
+        // timestamp deletes events `>= safeNow` in Chromium Blink (including the hold anchor),
+        // causing the new `linearRamp` to jump to `1.0`. Cancel only the prior ramp endpoint.
+        const priorRecoveryEnd = currentRamp.startTime + currentRamp.duration;
+        cancelAudioParamFuture(param, Math.max(safeNow + 1e-7, priorRecoveryEnd - 1e-7));
+      }
     } else {
       cancelAudioParamFuture(param, currentRamp.startTime);
       if (typeof (param as Partial<AudioParam>).setValueAtTime === 'function') {

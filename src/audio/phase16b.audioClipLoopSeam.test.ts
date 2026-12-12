@@ -26,6 +26,7 @@ import {
   MIN_SONG_LOOP_SEAM_FADE_SECONDS,
   SONG_LOOP_DEFERRED_PHRASE_COMP_NOTE,
   SONG_LOOP_SEAM_RETIRE_MARGIN_SECONDS,
+  STEADY_UNITY_SEAM_RAMP,
   cancelSeamFadeToUnity,
   computeConservativeConnectedInstanceBound,
   computeLaneCrossfadeDuration,
@@ -987,6 +988,95 @@ describe('Phase 16B Stage 2 — all 10 production AudioEngine seam scenarios, of
     // Advance RIGHT INTO Pass 1's active `sin-in` (`[origin + 0.050, origin + 0.060]`) AND `cos-out` (`[origin + 0.040, origin + 0.050]` -> at 0.052s both exist on active seamGainNodes!)
     advanceEngineClock(internals, env, origin + 0.052, 0.005);
     assert.doesNotThrow(() => engine.stop(), 'retireClipSourceInstance during active setValueCurveAtTime must not throw NotSupportedError');
+  });
+
+  it('Case 12: same-timestamp cancelSeamFadeToUnity -> scheduleSeamFadeOut preserves Blink hold anchor without jumping to 1.0', () => {
+    // Model Chromium Blink AudioParamTimeline::CancelValuesAndHoldAtTime:
+    // - removes events with time >= cancelTime
+    // - only holds an event whose interval strictly crosses cancelTime (curveEnd > cancelTime),
+    //   meaning a duplicate cancelAndHoldAtTime(t) at the exact same timestamp wipes the hold event.
+    type BlinkEvent = { kind: 'setValue' | 'linearRamp' | 'curve'; time: number; duration?: number; value: number };
+    const events: BlinkEvent[] = [];
+    const mockBlinkParam = {
+      value: 1,
+      setValueAtTime(value: number, time: number) {
+        events.push({ kind: 'setValue', time, value });
+        return this;
+      },
+      linearRampToValueAtTime(value: number, time: number) {
+        events.push({ kind: 'linearRamp', time, value });
+        return this;
+      },
+      setValueCurveAtTime(values: Float32Array, startTime: number, duration: number) {
+        events.push({ kind: 'curve', time: startTime, duration, value: values[0] ?? 1 });
+        return this;
+      },
+      cancelScheduledValues(cancelTime: number) {
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          if (events[i].time >= cancelTime) events.splice(i, 1);
+        }
+        return this;
+      },
+      cancelAndHoldAtTime(cancelTime: number) {
+        let activeCurve: BlinkEvent | null = null;
+        let activeLinearIdx = -1;
+        for (let i = 0; i < events.length; i += 1) {
+          const ev = events[i];
+          if (ev.kind === 'curve' && ev.time < cancelTime && ev.time + (ev.duration ?? 0) > cancelTime) {
+            activeCurve = ev;
+          }
+          if (ev.kind === 'linearRamp' && ev.time > cancelTime && activeLinearIdx === -1) {
+            const prev = events[i - 1];
+            if (prev && prev.time < cancelTime) {
+              activeLinearIdx = i;
+            }
+          }
+        }
+        let heldValue: number | null = null;
+        if (activeCurve) {
+          const u = (cancelTime - activeCurve.time) / (activeCurve.duration ?? 1);
+          activeCurve.duration = cancelTime - activeCurve.time;
+          heldValue = Math.cos(u * Math.PI * 0.5);
+        } else if (activeLinearIdx >= 1) {
+          const prev = events[activeLinearIdx - 1];
+          const next = events[activeLinearIdx];
+          const u = (cancelTime - prev.time) / Math.max(1e-9, next.time - prev.time);
+          heldValue = prev.value + (next.value - prev.value) * u;
+        }
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          if (events[i].time >= cancelTime) events.splice(i, 1);
+        }
+        if (heldValue !== null) {
+          events.push({ kind: 'setValue', time: cancelTime, value: heldValue });
+        }
+        return this;
+      },
+    } as unknown as AudioParam;
+
+    mockBlinkParam.setValueAtTime(1, 0.08);
+    const outRamp = scheduleSeamFadeOut(mockBlinkParam, STEADY_UNITY_SEAM_RAMP, 0.520, 0.010, 0.460);
+    const now = 0.5253514739229025;
+    const recRamp = cancelSeamFadeToUnity(mockBlinkParam, outRamp, now);
+    const reschedRamp = scheduleSeamFadeOut(mockBlinkParam, recRamp, 0.530, 0.010, now);
+
+    assert.equal(reschedRamp.kind, 'cos-out');
+    const holdAnchor = events.find(e => e.kind === 'setValue' && Math.abs(e.time - now) < 1e-9);
+    assert.ok(holdAnchor, 'Chromium hold anchor at `now` must survive immediate scheduleSeamFadeOut');
+    assert.ok(holdAnchor.value < 0.70 && holdAnchor.value > 0.60, `hold value must match cos(0.535*pi/2), got ${holdAnchor.value}`);
+    const newBridge = events.find(e => e.kind === 'linearRamp');
+    assert.ok(newBridge && Math.abs(newBridge.time - (0.530 - 1e-5)) < 1e-9, 'new bridge linearRamp ends at fadeStart - 1e-5');
+    assert.equal(events.filter(e => e.kind === 'linearRamp').length, 1, 'old recovery linearRamp cancelled cleanly');
+
+    // Also verify delayed reschedule mid-linear-recovery (`laterNow > recRamp.startTime + 1e-9`)
+    events.length = 0;
+    mockBlinkParam.setValueAtTime(1, 0.08);
+    const out2 = scheduleSeamFadeOut(mockBlinkParam, STEADY_UNITY_SEAM_RAMP, 0.620, 0.010, 0.560);
+    const rec2 = cancelSeamFadeToUnity(mockBlinkParam, out2, 0.624);
+    const resched2 = scheduleSeamFadeOut(mockBlinkParam, rec2, 0.628, 0.010, 0.626);
+    assert.equal(resched2.kind, 'cos-out');
+    const heldLater = events.find(e => e.kind === 'setValue' && Math.abs(e.time - 0.626) < 1e-9);
+    assert.ok(heldLater && heldLater.value > 0.85 && heldLater.value < 0.95, `delayed cancelAndHoldAtTime holds mid-recovery at laterNow, got ${heldLater?.value}`);
+    assert.equal(events.filter(e => e.kind === 'linearRamp').length, 1, 'only new bridge linearRamp remains');
   });
 });
 
