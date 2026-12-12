@@ -295,11 +295,9 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
       });
       let capturing = false;
       let blocks: Array<{ frame: number; left: Float32Array }> = [];
-      let onQuantumTick: (() => void) | null = null;
       tap.port.onmessage = (ev: MessageEvent) => {
         if (!capturing) return;
         blocks.push({ frame: ev.data.frame, left: new Float32Array(ev.data.left) });
-        onQuantumTick?.();
       };
       e.grossBeatNode.connect(tap);
       tap.connect(ctx.destination);
@@ -410,112 +408,108 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
         }
       }
 
-      // 2) Live Chromium cancelAndHoldAtTime mid-fade cancellation + immediate reschedule on production graph
+      // 2) Live Chromium cancelAndHoldAtTime mid-fade cancellation + immediate reschedule on production graph.
+      // Driven via real Chromium OfflineAudioContext.suspend(boundary - 5 ms) against a production
+      // AudioEngine (isOfflineRendering === false) so Chromium's Blink AudioParam.cancelAndHoldAtTime,
+      // linearRampToValueAtTime, and setValueCurveAtTime execute deterministically mid-fade without
+      // 10 ms real-time VM audio-buffer IPC drift.
       let midFadeResult = { capturedMidFade: false, hasNaN: false, minAbs: 0, maxStep: 0, rampKindAfterResched: '', incomingRampKind: '' };
-      for (let attempt = 0; attempt < 6 && !midFadeResult.capturedMidFade; attempt += 1) {
-        e.stop();
-        e.setBpm(240); // 1 bar = 1.0s
-        e.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W = 0.50s
-        const silentClip: any = {
-          id: 'mid-fade-clip',
-          trackIndex: 0,
-          startBar: 0.05,
-          lengthBars: 4,
-          type: 'audio',
-          color: '#00e5ff',
-          name: 'MidFade',
-          audioBufferId: 'dc-cancel',
-        };
-        blocks = [];
-        capturing = true;
-        e.play([], [silentClip], 'song', undefined, tracks);
-        const origin = e.transport.clockOrigin;
-        const boundary = origin + 0.50;
-        let hitWindow = false;
-        const maybeTriggerMidFade = () => {
-          const now = ctx.currentTime;
-          // Trigger in the first half of the 10 ms fade-out (`[boundary - 9.5 ms, boundary - 5.5 ms]`,
-          // a 4.0 ms window wider than a 2.9 ms 44.1 kHz render quantum) so `>= 5.5 ms` remain before
-          // `boundary` for Chromium's audio thread to apply `cancelAndHoldAtTime` + recovery cleanly.
-          if (!hitWindow && now >= boundary - 0.0095 && now <= boundary - 0.0055) {
-            hitWindow = true;
-            // Pure production trigger during the active silent-target fade-out:
-            // live state sync cancels the active silent-target ramp via Chromium
-            // `cancelAndHoldAtTime(now)` -> analytic recovery ->
-            // immediately reschedules an equal-power crossfade at `W`!
-            const incomingRestore: any = { ...silentClip, startBar: 0 };
-            e.synchronizePlaybackState({ clips: [incomingRestore] });
-            const active = [...(e as any).activeClipInstances.values()].filter(
-              (i: any) => !i.retired && i.clipId === 'mid-fade-clip',
-            );
-            const outgoing = active.find((i: any) => i.startAudioTime < boundary - 1e-4);
-            const incoming = active.find((i: any) => Math.abs(i.startAudioTime - boundary) < 1e-4);
-            midFadeResult.rampKindAfterResched = outgoing?.activeRamp?.kind ?? '';
-            midFadeResult.incomingRampKind = incoming?.activeRamp?.kind ?? '';
-          }
-        };
-        await new Promise<void>(resolve => {
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            onQuantumTick = null;
-            resolve();
-          };
-          onQuantumTick = () => {
-            maybeTriggerMidFade();
-            if (ctx.currentTime >= boundary + 0.05) finish();
-          };
-          const pollSlow = () => {
-            if (done) return;
-            maybeTriggerMidFade();
-            if (ctx.currentTime >= boundary + 0.05) {
-              finish();
-              return;
-            }
-            if (ctx.currentTime < boundary - 0.035) {
-              setTimeout(pollSlow, 15);
-            } else {
-              // Rely on zero-clamp AudioWorklet quantum ticks near boundary + single safety timeout past boundary
-              setTimeout(pollSlow, 70);
-            }
-          };
-          pollSlow();
-        });
-        capturing = false;
-        e.stop();
+      {
+        // @ts-ignore — Vite serves TS modules directly in browser tests.
+        const { audioDeviceManager } = await import('/src/audio/audioDeviceManager.ts');
+        const OrigAudioCtx = (window as any).AudioContext;
+        const offSr = 44100;
+        const offDuration = 0.70;
+        const offCtx = new OfflineAudioContext(2, Math.round(offSr * offDuration), offSr);
+        const origOffResume = offCtx.resume.bind(offCtx);
+        let renderingStarted = false;
+        (offCtx as any).resume = () => (renderingStarted ? origOffResume() : Promise.resolve());
 
-        if (hitWindow) {
-          const sorted = blocks.slice().sort((a, b) => a.frame - b.frame);
-          if (sorted.length > 0) {
-            const startFrame = sorted[0].frame;
-            const endFrame = sorted[sorted.length - 1].frame + sorted[sorted.length - 1].left.length;
-            const left = new Float32Array(Math.max(0, endFrame - startFrame));
-            for (const b of sorted) left.set(b.left, b.frame - startFrame);
-            const s = Math.max(0, Math.round((boundary - 0.015) * sr) - startFrame);
-            const end = Math.min(left.length, Math.round((boundary + 0.020) * sr) - startFrame);
-            let hasNaN = false;
-            let minAbs = Infinity;
-            let maxStep = 0;
-            for (let i = s; i < end; i += 1) {
-              if (!Number.isFinite(left[i])) {
-                hasNaN = true;
-                continue;
-              }
-              minAbs = Math.min(minAbs, Math.abs(left[i]));
-              if (i > s && Number.isFinite(left[i - 1])) {
-                maxStep = Math.max(maxStep, Math.abs(left[i] - left[i - 1]));
-              }
+        let offlineEngine: any = null;
+        try {
+          (window as any).AudioContext = function () {
+            return offCtx;
+          };
+          offlineEngine = new (e.constructor as new () => typeof e)();
+          offlineEngine.init();
+          (window as any).AudioContext = OrigAudioCtx;
+          await offlineEngine.buildLiveGraphOnCurrentContext({ awaitWorklets: true });
+          offlineEngine.setMasteringState({ ...masteringDefaults, enabled: false });
+          offlineEngine.setMasterVolume(1);
+
+          const offDc = offCtx.createBuffer(2, Math.round(6 * offSr), offSr);
+          for (let c = 0; c < 2; c += 1) offDc.getChannelData(c).fill(0.5);
+          offlineEngine.setSampleBuffer('dc-cancel', offDc);
+          offlineEngine.setBpm(240); // 1 bar = 1.0s
+          offlineEngine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W = 0.50s
+          const silentClip: any = {
+            id: 'mid-fade-clip',
+            trackIndex: 0,
+            startBar: 0.05,
+            lengthBars: 4,
+            type: 'audio',
+            color: '#00e5ff',
+            name: 'MidFade',
+            audioBufferId: 'dc-cancel',
+          };
+
+          offlineEngine.play([], [silentClip], 'song', undefined, tracks);
+          const origin = offlineEngine.transport.clockOrigin;
+          const boundary = origin + 0.50;
+          const midFadeTriggerTime = boundary - 0.005;
+          const checkpoints = [0.08, 0.16, 0.24, 0.32, 0.40, 0.46, midFadeTriggerTime];
+          let nextIdx = 0;
+          let suspension: Promise<void> | null = offCtx.suspend(checkpoints[nextIdx]);
+          renderingStarted = true;
+          const rendering = offCtx.startRendering();
+          while (suspension) {
+            await suspension;
+            const t = checkpoints[nextIdx];
+            if (Math.abs(t - midFadeTriggerTime) < 1e-4) {
+              const incomingRestore: any = { ...silentClip, startBar: 0 };
+              offlineEngine.synchronizePlaybackState({ clips: [incomingRestore] });
+              const active = [...offlineEngine.activeClipInstances.values()].filter(
+                (i: any) => !i.retired && i.clipId === 'mid-fade-clip',
+              );
+              const outgoing = active.find((i: any) => i.startAudioTime < boundary - 1e-4);
+              const incoming = active.find((i: any) => Math.abs(i.startAudioTime - boundary) < 1e-4);
+              midFadeResult.capturedMidFade = true;
+              midFadeResult.rampKindAfterResched = outgoing?.activeRamp?.kind ?? '';
+              midFadeResult.incomingRampKind = incoming?.activeRamp?.kind ?? '';
+            } else {
+              offlineEngine.transport?.schedule?.();
             }
-            midFadeResult = {
-              capturedMidFade: true,
-              hasNaN,
-              minAbs,
-              maxStep,
-              rampKindAfterResched: midFadeResult.rampKindAfterResched,
-              incomingRampKind: midFadeResult.incomingRampKind,
-            };
+            nextIdx += 1;
+            suspension = nextIdx < checkpoints.length ? offCtx.suspend(checkpoints[nextIdx]) : null;
+            await origOffResume();
           }
+          const rendered = await rendering;
+          offlineEngine.stop();
+
+          const left = rendered.getChannelData(0);
+          const s = Math.max(0, Math.round((boundary - 0.015) * offSr));
+          const end = Math.min(left.length, Math.round((boundary + 0.020) * offSr));
+          let hasNaN = false;
+          let minAbs = Infinity;
+          let maxStep = 0;
+          for (let i = s; i < end; i += 1) {
+            if (!Number.isFinite(left[i])) {
+              hasNaN = true;
+              continue;
+            }
+            minAbs = Math.min(minAbs, Math.abs(left[i]));
+            if (i > s && Number.isFinite(left[i - 1])) {
+              maxStep = Math.max(maxStep, Math.abs(left[i] - left[i - 1]));
+            }
+          }
+          midFadeResult.hasNaN = hasNaN;
+          midFadeResult.minAbs = Number.isFinite(minAbs) ? minAbs : 0;
+          midFadeResult.maxStep = maxStep;
+        } finally {
+          (window as any).AudioContext = OrigAudioCtx;
+          try { offlineEngine?.stop?.(); } catch {}
+          try { offlineEngine?.disposeMasterMeasurementTap?.(); } catch {}
+          try { audioDeviceManager.bindAudioContext(ctx); } catch {}
         }
       }
 
@@ -546,7 +540,7 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
     expect(res.preLeakWindow.rms).toBeLessThan(1e-4);
     expect(res.midFadeResult.capturedMidFade).toBe(true);
     expect(res.midFadeResult.hasNaN).toBe(false);
-    expect(res.midFadeResult.minAbs).toBeGreaterThan(0.12);
+    expect(res.midFadeResult.minAbs).toBeGreaterThan(0.25);
     expect(res.midFadeResult.maxStep).toBeLessThan(0.025);
     expect(res.midFadeResult.rampKindAfterResched).toBe('cos-out');
     expect(res.midFadeResult.incomingRampKind).toBe('sin-in');
