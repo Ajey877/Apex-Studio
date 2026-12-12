@@ -940,6 +940,54 @@ describe('Phase 16B Stage 2 — all 10 production AudioEngine seam scenarios, of
       assert.equal(wrapSegments.length, 1, 'deferred mid-group comp schedules only the spanning segment');
     }
   });
+
+  it('Case 11: retiring a seamGainNode mid-setValueCurveAtTime clears curves before setValueAtTime (zero Chromium NotSupportedError)', () => {
+    const { engine, internals, ctx, makeBuffer, env } = setup(44100);
+    // Wrap ctx.createGain so every GainNode.gain strictly enforces Chromium's W3C rule:
+    // `setValueAtTime(v, t)` overlapping an uncancelled `setValueCurveAtTime(c, start, dur)` throws NotSupportedError.
+    const origCreateGain = ctx.createGain.bind(ctx);
+    ctx.createGain = (() => {
+      const node = origCreateGain();
+      const param = node.gain as AudioParam;
+      const curves: Array<{ start: number; end: number }> = [];
+      const origCurve = param.setValueCurveAtTime.bind(param);
+      const origSet = param.setValueAtTime.bind(param);
+      const origCancel = param.cancelScheduledValues.bind(param);
+      param.setValueCurveAtTime = ((values: Float32Array | number[], startTime: number, duration: number) => {
+        curves.push({ start: startTime, end: startTime + duration });
+        return origCurve(values, startTime, duration);
+      }) as typeof param.setValueCurveAtTime;
+      param.cancelScheduledValues = ((cancelTime: number) => {
+        for (let i = curves.length - 1; i >= 0; i -= 1) {
+          if (curves[i].end >= cancelTime) curves.splice(i, 1);
+        }
+        return origCancel(cancelTime);
+      }) as typeof param.cancelScheduledValues;
+      param.setValueAtTime = ((value: number, startTime: number) => {
+        for (const c of curves) {
+          if (startTime >= c.start && startTime <= c.end) {
+            throw new DOMException(
+              `setValueAtTime(${value}, ${startTime}) overlaps setValueCurveAtTime([${c.start}, ${c.end}])`,
+              'NotSupportedError',
+            );
+          }
+        }
+        return origSet(value, startTime);
+      }) as typeof param.setValueAtTime;
+      return node;
+    }) as typeof ctx.createGain;
+
+    engine.setSampleBuffer('b-stop-curve', makeBuffer(2, () => 0.4));
+    engine.setBpm(300); // 1 step = 0.050s; matches Chromium Test 3 high-rate seam overlap conditions
+    engine.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 1 / 16 });
+    const clip = makeAudioClip({ id: 'stop-curve-clip', startBar: 0, lengthBars: 2, audioBufferId: 'b-stop-curve' });
+
+    engine.play([], [clip], 'song', undefined, defaultMixerTracks());
+    const origin = internals.transport!.clockOrigin;
+    // Advance RIGHT INTO Pass 1's active `sin-in` (`[origin + 0.050, origin + 0.060]`) AND `cos-out` (`[origin + 0.040, origin + 0.050]` -> at 0.052s both exist on active seamGainNodes!)
+    advanceEngineClock(internals, env, origin + 0.052, 0.005);
+    assert.doesNotThrow(() => engine.stop(), 'retireClipSourceInstance during active setValueCurveAtTime must not throw NotSupportedError');
+  });
 });
 
 describe('Phase 16B Stage 2 — real PCM verification matrix via web-audio-engine@0.13.4', () => {

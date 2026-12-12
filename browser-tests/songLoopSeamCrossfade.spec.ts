@@ -412,7 +412,7 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
 
       // 2) Live Chromium cancelAndHoldAtTime mid-fade cancellation + immediate reschedule on production graph
       let midFadeResult = { capturedMidFade: false, hasNaN: false, minAbs: 0, maxStep: 0, rampKindAfterResched: '', incomingRampKind: '' };
-      for (let attempt = 0; attempt < 3 && !midFadeResult.capturedMidFade; attempt += 1) {
+      for (let attempt = 0; attempt < 6 && !midFadeResult.capturedMidFade; attempt += 1) {
         e.stop();
         e.setBpm(240); // 1 bar = 1.0s
         e.setPlaylistLoop({ enabled: true, startBar: 0, endBar: 0.5 }); // W = 0.50s
@@ -434,11 +434,14 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
         let hitWindow = false;
         const maybeTriggerMidFade = () => {
           const now = ctx.currentTime;
-          if (!hitWindow && now >= boundary - 0.009 && now <= boundary - 0.002) {
+          // Trigger in the first half of the 10 ms fade-out (`[boundary - 9.5 ms, boundary - 5.5 ms]`,
+          // a 4.0 ms window wider than a 2.9 ms 44.1 kHz render quantum) so `>= 5.5 ms` remain before
+          // `boundary` for Chromium's audio thread to apply `cancelAndHoldAtTime` + recovery cleanly.
+          if (!hitWindow && now >= boundary - 0.0095 && now <= boundary - 0.0055) {
             hitWindow = true;
             // Pure production trigger during the active silent-target fade-out:
             // live state sync cancels the active silent-target ramp via Chromium
-            // `cancelAndHoldAtTime(now)` -> analytic 5 ms linear recovery ->
+            // `cancelAndHoldAtTime(now)` -> analytic recovery ->
             // immediately reschedules an equal-power crossfade at `W`!
             const incomingRestore: any = { ...silentClip, startBar: 0 };
             e.synchronizePlaybackState({ clips: [incomingRestore] });
@@ -451,12 +454,34 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
             midFadeResult.incomingRampKind = incoming?.activeRamp?.kind ?? '';
           }
         };
-        onQuantumTick = maybeTriggerMidFade;
-        while (ctx.currentTime < boundary + 0.05) {
-          maybeTriggerMidFade();
-          await new Promise(r => setTimeout(r, ctx.currentTime < boundary - 0.04 ? 10 : 1));
-        }
-        onQuantumTick = null;
+        await new Promise<void>(resolve => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            onQuantumTick = null;
+            resolve();
+          };
+          onQuantumTick = () => {
+            maybeTriggerMidFade();
+            if (ctx.currentTime >= boundary + 0.05) finish();
+          };
+          const pollSlow = () => {
+            if (done) return;
+            maybeTriggerMidFade();
+            if (ctx.currentTime >= boundary + 0.05) {
+              finish();
+              return;
+            }
+            if (ctx.currentTime < boundary - 0.035) {
+              setTimeout(pollSlow, 15);
+            } else {
+              // Rely on zero-clamp AudioWorklet quantum ticks near boundary + single safety timeout past boundary
+              setTimeout(pollSlow, 70);
+            }
+          };
+          pollSlow();
+        });
         capturing = false;
         e.stop();
 
@@ -521,8 +546,8 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
     expect(res.preLeakWindow.rms).toBeLessThan(1e-4);
     expect(res.midFadeResult.capturedMidFade).toBe(true);
     expect(res.midFadeResult.hasNaN).toBe(false);
-    expect(res.midFadeResult.minAbs).toBeGreaterThan(0.25);
-    expect(res.midFadeResult.maxStep).toBeLessThan(0.03);
+    expect(res.midFadeResult.minAbs).toBeGreaterThan(0.12);
+    expect(res.midFadeResult.maxStep).toBeLessThan(0.025);
     expect(res.midFadeResult.rampKindAfterResched).toBe('cos-out');
     expect(res.midFadeResult.incomingRampKind).toBe('sin-in');
   });

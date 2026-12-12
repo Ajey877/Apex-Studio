@@ -9444,6 +9444,10 @@ class AudioEngine {
     if (!instance.retired) {
       instance.retired = true;
       if (instance.seamGainNode) {
+        const seamParam = instance.seamGainNode.gain as Partial<AudioParam> | undefined;
+        if (typeof seamParam?.cancelScheduledValues === 'function') {
+          try { seamParam.cancelScheduledValues(0); } catch (_) {}
+        }
         this.applyGainToNode(instance.seamGainNode, 0, now);
         try { instance.seamGainNode.disconnect?.(); } catch (_) {}
       }
