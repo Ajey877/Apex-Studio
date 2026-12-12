@@ -433,7 +433,7 @@ test.describe('Phase 16B Stage 2 — Song Loop Clip Seams (Chromium Web Audio)',
           offlineEngine = new (e.constructor as new () => typeof e)();
           offlineEngine.init();
           (window as any).AudioContext = OrigAudioCtx;
-          await offlineEngine.buildLiveGraphOnCurrentContext({ awaitWorklets: true });
+          await offlineEngine.prepareMasteringLimiter(offlineEngine.masteringProcessor);
           offlineEngine.setMasteringState({ ...masteringDefaults, enabled: false });
           offlineEngine.setMasterVolume(1);
 
