@@ -48,6 +48,7 @@ import {
 } from '../parameterScaling';
 import { formatFxSlotTargetId, resolveFxParameterUpdate } from '../fxParameterControl';
 import { SLOT_MIX_PARAMETER, fxParamValueFromNormalized, resolveFxParameterSpec } from '../fxParameterContract';
+import { translateSlotParamToFxName } from '../liveFxChainHardening';
 import type { FxType, MixerTrack } from '../../types/daw';
 
 /**
@@ -194,16 +195,6 @@ export const buildFxTargetBinding = (
   const effect = resolveEffect(update.trackId, slotId);
   if (!effect) return [];
 
-  // The contract id (`'time'`, `'threshold'`, …) is what `FxSlot.params` stores;
-  // the effect needs the AudioParam name (`'delayTime'`, …). The translation table
-  // lives in `liveFxChainHardening`, the same one the live-apply path uses.
-  const translate = (name: string): string => {
-    const inner = (effect as unknown as { instance?: { name?: string } }).instance
-      ?? (effect as unknown as { effect?: { name?: string } }).effect;
-    if ((inner as { name?: string } | undefined)?.name === 'Delay' && name === 'time') return 'delayTime';
-    return name;
-  };
-
   if (update.isMix) {
     return [{
       param: effectParamSurface(effect, 'mix', effectMixFallback(effect)),
@@ -213,7 +204,7 @@ export const buildFxTargetBinding = (
   const toParamValue = fxContractConversion(update.fxType, update.paramId);
   if (!toParamValue) return [];
   return [{
-    param: effectParamSurface(effect, translate(update.paramId), update.value),
+    param: effectParamSurface(effect, translateSlotParamToFxName(effect, update.paramId), update.value),
     // The conversion is a stable function for the (FX family, parameter) pair, so
     // the scheduler recognises the same binding across step windows and keeps its
     // cancel/hold history.

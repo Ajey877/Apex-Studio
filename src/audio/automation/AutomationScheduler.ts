@@ -340,6 +340,14 @@ export interface AutomationWindowRequest {
   windowSteps: number;
   /** Already-resolved clips for this take. */
   clips: readonly AutomationScheduleWindow[];
+  /**
+   * Optional exclusive loop-wrap upper step bound (e.g., `songLoop.endStep`).
+   * Linear ramps and flattened tension sub-ramps will stop at `maxEndStep`
+   * when `maxEndStep > anchorStep`, or at `anchorStep + windowSteps` when
+   * `maxEndStep <= anchorStep`, preventing future events from overshooting the
+   * wrap boundary and blocking post-wrap re-anchoring.
+   */
+  maxEndStep?: number;
 }
 
 /** One event this scheduler intends to write into an AudioParam. */
@@ -349,29 +357,26 @@ interface EmissionPoint {
   value: number;
 }
 
+interface RecordedTimelineEvent {
+  kind: 'set' | 'ramp';
+  time: number;
+  value: number;
+}
+
 type BoundParamState = {
   binding: AutomationParamBinding;
-  /**
-   * Whether this entry's `binding` is the *same live object* that was previously
-   * bound for this key. When it is, an adopted event is genuinely present on the
-   * parameter. When it is not (a builder produced a fresh wrapper around the same
-   * underlying effect), the adopted history is bookkeeping only and must never be
-   * used as the origin of a real `linearRampToValueAtTime`: that ramp would start
-   * from a value the parameter never had, because no pin precedes it.
-   */
   /** Audio time of the last event written by this scheduler. */
   lastTime: number;
   /** Value the parameter holds from `lastTime` until the next event. */
   originValue: number;
   /** Value in effect at `lastTime` (the ramp endpoint after a ramp). */
   lastValue: number;
-  /**
-   * The normalized curve value that produced `lastValue`. Kept so a rebind can
-   * verify that the *new* conversion would reproduce the exact same event before
-   * adopting this entry's scheduling history.
-   */
   /** True once the parameter's value can be evaluated at any instant. */
   written: boolean;
+  /** Ordered event history written to this param (bounded for long-running loops). */
+  events: RecordedTimelineEvent[];
+  /** Value held prior to `events[0]` if any. */
+  initialValue: number;
 } & (
   | {
       /** The last event was a pin: the value is constant from `lastTime` on. */
@@ -382,7 +387,6 @@ type BoundParamState = {
       lastKind: 'ramp';
       rampStartTime: number;
       rampStartValue: number;
-      /** Normalized curve value at `rampStartTime`, so the curve can be re-evaluated. */
     }
 );
 
@@ -421,30 +425,53 @@ const valueAtStep = (clip: AutomationScheduleWindow, step: number): number | nul
 const normalizedX = (clip: AutomationScheduleWindow, step: number): number =>
   Math.max(0, Math.min(1, (step - clip.clipStartStep) / clip.clipLengthSteps));
 
-/** Value in effect at `time`, replaying this scheduler's own event history. */
-const valueInEffectAt = (entry: BoundParamState, time: number): number => {
-  if (!entry.written) return entry.binding.param.value;
-  if (time >= entry.lastTime) {
-    if (entry.lastKind === 'set') return entry.lastValue;
-    const span = entry.lastTime - entry.rampStartTime;
-    if (span <= 0) return entry.lastValue;
-    const progress = Math.min(1, Math.max(0, (time - entry.rampStartTime) / span));
-    return entry.rampStartValue + (entry.lastValue - entry.rampStartValue) * progress;
+/** Value in effect at `time` plus any ramp segment spanning `time`. */
+const inspectTimelineAt = (
+  entry: BoundParamState,
+  time: number,
+): { value: number; interruptedRamp: { startTime: number; startValue: number } | null } => {
+  if (!entry.written || entry.events.length === 0) {
+    return { value: entry.binding.param.value, interruptedRamp: null };
   }
-  // An instant inside the last ramp (the event has been scheduled but its end time
-  // is still in the future): evaluate the ramp, because that is what the parameter
-  // is actually doing right now. Returning its endpoint would make a Stop or Pause
-  // hold the future value and audibly jump.
-  if (entry.lastKind === 'ramp') {
-    const span = entry.lastTime - entry.rampStartTime;
-    if (span > 0) {
-      const progress = Math.min(1, Math.max(0, (time - entry.rampStartTime) / span));
-      return entry.rampStartValue + (entry.lastValue - entry.rampStartValue) * progress;
+  let held = entry.initialValue;
+  let priorTime = entry.events[0]!.time;
+  for (const event of entry.events) {
+    if (event.kind === 'set') {
+      if (event.time > time + VALUE_EPSILON) break;
+      held = event.value;
+      priorTime = event.time;
+      continue;
     }
-    return entry.lastValue;
+    if (event.time <= time + VALUE_EPSILON) {
+      held = event.value;
+      priorTime = event.time;
+      continue;
+    }
+    const span = event.time - priorTime;
+    const progress = span > 0 ? Math.min(1, Math.max(0, (time - priorTime) / span)) : 1;
+    const value = held + (event.value - held) * progress;
+    const interruptedRamp = priorTime < time - VALUE_EPSILON && event.time > time + VALUE_EPSILON
+      ? { startTime: priorTime, startValue: held }
+      : null;
+    return { value, interruptedRamp };
   }
-  // Before the first event there is nothing to hold but the pinned value.
-  return entry.lastValue;
+  return { value: held, interruptedRamp: null };
+};
+
+/** Keeps entry.events O(1) bounded across long loop runs without losing active anchors. */
+const pruneEntryEvents = (entry: BoundParamState): void => {
+  if (entry.events.length <= 512) return;
+  const targetIdx = entry.events.length - 128;
+  // Find a 'set' event or settled ramp boundary at or before targetIdx so
+  // subsequent ramps still have an exact start time and value.
+  let keepFrom = targetIdx;
+  while (keepFrom > 0 && entry.events[keepFrom]!.kind !== 'set') {
+    keepFrom -= 1;
+  }
+  if (keepFrom <= 0) return;
+  const anchor = entry.events[keepFrom]!;
+  entry.initialValue = anchor.value;
+  entry.events = entry.events.slice(keepFrom);
 };
 
 export class AutomationScheduler {
@@ -524,6 +551,8 @@ export class AutomationScheduler {
         lastTime: Number.NEGATIVE_INFINITY,
         lastValue: binding.param.value,
         originValue: binding.param.value,
+        initialValue: binding.param.value,
+        events: [],
         written: false,
         lastKind: 'set',
       } as BoundParamState);
@@ -562,11 +591,21 @@ export class AutomationScheduler {
    * no longer belongs to the take (and, across a graph rebuild, into nodes the
    * engine has already replaced).
    */
-  retainTargets(keepTargetKeys: ReadonlySet<string>): void {
+  retainTargets(
+    keepTargetKeys: ReadonlySet<string>,
+    cancelAtTime?: number,
+    currentAudioTime?: number,
+  ): void {
     for (const key of Array.from(this.state.keys())) {
       const [type, targetId, paramName] = key.split(TARGET_SEPARATOR);
       const targetKey = `${type}:${targetId ?? ''}:${paramName ?? ''}`;
-      if (!keepTargetKeys.has(targetKey)) this.state.delete(key);
+      if (!keepTargetKeys.has(targetKey)) {
+        if (cancelAtTime !== undefined && Number.isFinite(cancelAtTime)) {
+          const entry = this.state.get(key);
+          if (entry) this.cancelEntry(entry, cancelAtTime, currentAudioTime);
+        }
+        this.state.delete(key);
+      }
     }
   }
 
@@ -574,6 +613,18 @@ export class AutomationScheduler {
   reset(): void {
     this.state.clear();
     this.generation += 1;
+  }
+
+  /**
+   * Cancels future scheduled events for a single target at or after `time` and
+   * holds the value in effect there.
+   */
+  cancelTarget(target: AutomationSchedulerTarget, time: number, currentAudioTime?: number): void {
+    if (!Number.isFinite(time)) return;
+    const prefix = targetPrefix(target);
+    for (const [key, entry] of this.state) {
+      if (key.startsWith(prefix)) this.cancelEntry(entry, time, currentAudioTime);
+    }
   }
 
   /**
@@ -585,9 +636,9 @@ export class AutomationScheduler {
    * `time`. Without that pin a cancelled linear ramp snaps back to the ramp's
    * *start* value — the audible jump this phase exists to remove.
    */
-  cancel(time: number): void {
+  cancel(time: number, currentAudioTime?: number): void {
     if (!Number.isFinite(time)) return;
-    for (const entry of this.state.values()) this.cancelEntry(entry, time);
+    for (const entry of this.state.values()) this.cancelEntry(entry, time, currentAudioTime);
   }
 
   /**
@@ -602,8 +653,9 @@ export class AutomationScheduler {
     time: number,
     clips: readonly AutomationScheduleWindow[],
     positionStep: number,
+    currentAudioTime?: number,
   ): void {
-    this.cancel(time);
+    this.cancel(time, currentAudioTime);
     for (const clip of clips) {
       const normalized = valueAtStep(clip, positionStep);
       if (normalized === null) continue;
@@ -648,21 +700,43 @@ export class AutomationScheduler {
 
     const windowStartStep = request.anchorStep;
     const windowEndStep = request.anchorStep + request.windowSteps;
-    const windowEndTime = audioTimeForStep(windowEndStep, request);
+    const rawMaxEndStep = request.maxEndStep;
+    const effectiveMaxEndStep =
+      typeof rawMaxEndStep === 'number' && Number.isFinite(rawMaxEndStep)
+        ? rawMaxEndStep > windowStartStep
+          ? rawMaxEndStep
+          : windowEndStep
+        : undefined;
+    const effectiveWindowEndStep = effectiveMaxEndStep !== undefined
+      ? Math.min(windowEndStep, effectiveMaxEndStep)
+      : windowEndStep;
+    const effectiveWindowEndTime = audioTimeForStep(effectiveWindowEndStep, request);
     const scheduledGeneration = this.generation;
     let scheduled = 0;
 
-    for (const clip of request.clips) {
+    const orderedClips = request.clips.length > 1
+      ? [...request.clips].sort((a, b) =>
+          a.clipStartStep - b.clipStartStep ||
+          (a.clipStartStep + a.clipLengthSteps) - (b.clipStartStep + b.clipLengthSteps)
+        )
+      : request.clips;
+
+    for (const clip of orderedClips) {
       if (scheduledGeneration !== this.generation) break;
       if (!clip.points || clip.points.length < 2) continue;
       if (!Number.isFinite(clip.clipStartStep) || !Number.isFinite(clip.clipLengthSteps) || clip.clipLengthSteps <= 0) continue;
 
       const clipEndStep = clip.clipStartStep + clip.clipLengthSteps;
+      // If a Song loop boundary cuts off strictly before this clip begins, do not
+      // emit future events from post-loop clips before the wrap executes.
+      if (effectiveMaxEndStep !== undefined && rawMaxEndStep !== undefined && rawMaxEndStep > windowStartStep && clip.clipStartStep >= effectiveMaxEndStep) {
+        continue;
+      }
       // A window that starts exactly on the clip's end still carries that final
       // instant: a step landing on the last step of a lane must read the lane's
       // endpoint, which is what the pre-Phase-15 per-step evaluator did.
       if (clipEndStep < windowStartStep) continue;
-      if (clip.clipStartStep >= windowEndStep) continue;
+      if (clip.clipStartStep >= effectiveWindowEndStep) continue;
 
       const prefix = targetPrefix(clip.target);
       const entries: BoundParamState[] = [];
@@ -671,7 +745,14 @@ export class AutomationScheduler {
       }
       if (entries.length === 0) continue;
 
-      const points = collectEmissionPoints(clip, request, windowStartStep, windowEndStep, windowEndTime);
+      const points = collectEmissionPoints(
+        clip,
+        request,
+        windowStartStep,
+        effectiveWindowEndStep,
+        effectiveWindowEndTime,
+        effectiveMaxEndStep,
+      );
       if (points.length === 0) continue;
 
       for (const entry of entries) {
@@ -704,7 +785,7 @@ export class AutomationScheduler {
         Math.abs(entry.lastValue - value) <= VALUE_EPSILON) {
       return;
     }
-    if (entry.written && time < entry.lastTime) return;
+    if (entry.written && time < entry.lastTime - VALUE_EPSILON) return;
     try {
       if (typeof entry.binding.param.setValueAtTime === 'function') {
         entry.binding.param.setValueAtTime(value, time);
@@ -715,6 +796,9 @@ export class AutomationScheduler {
       // A closed context or a mocked param: automation must never take playback
       // down. The value is already in project state.
     }
+    if (!entry.written) entry.initialValue = value;
+    entry.events.push({ kind: 'set', time, value });
+    pruneEntryEvents(entry);
     entry.lastTime = time;
     entry.lastValue = value;
     entry.originValue = value;
@@ -748,6 +832,8 @@ export class AutomationScheduler {
     } catch (_) {
       // See `writePin`.
     }
+    entry.events.push({ kind: 'ramp', time, value });
+    pruneEntryEvents(entry);
     const next: BoundParamState = {
       ...entry,
       lastTime: time,
@@ -769,18 +855,12 @@ export class AutomationScheduler {
    * param had when its automation was last scheduled, not the value the timeline
    * has reached.
    */
-  private cancelEntry(entry: BoundParamState, time: number): void {
-    const holdValue = valueInEffectAt(entry, time);
-    // The history that must survive the cancel: a ramp crossing the cancel point
-    // is removed as a whole by `cancelScheduledValues`, which would also erase its
-    // already-elapsed part and leave the parameter flat before `time`. Remember the
-    // segment so it can be re-asserted after the cancel.
-    const interruptedRamp = entry.written &&
-      entry.lastKind === 'ramp' &&
-      entry.rampStartTime < time &&
-      entry.lastTime > time
-      ? { startTime: entry.rampStartTime, startValue: entry.rampStartValue }
-      : null;
+  private cancelEntry(entry: BoundParamState, time: number, currentAudioTime?: number): void {
+    const { value: holdValue, interruptedRamp } = inspectTimelineAt(entry, time);
+    const safeNow =
+      currentAudioTime !== undefined && Number.isFinite(currentAudioTime)
+        ? currentAudioTime
+        : Number.NEGATIVE_INFINITY;
     try {
       if (typeof entry.binding.param.cancelScheduledValues === 'function') {
         entry.binding.param.cancelScheduledValues(time);
@@ -788,25 +868,72 @@ export class AutomationScheduler {
     } catch (_) {
       // Ignore a param that no longer belongs to a live context.
     }
+    const surviving = entry.events.filter(event => event.time < time - VALUE_EPSILON);
     if (interruptedRamp) {
-      // Restore the elapsed part of the ramp, then hold its interpolated value at
-      // `time`. The AudioParam timeline before `time` is therefore unchanged and
-      // the handle stops there instead of snapping back.
-      try {
-        if (typeof entry.binding.param.setValueAtTime === 'function') {
-          entry.binding.param.setValueAtTime(interruptedRamp.startValue, interruptedRamp.startTime);
+      if (interruptedRamp.startTime < safeNow - 1e-6) {
+        if (time > safeNow + 1e-6) {
+          // A future cancel across a ramp that started before currentTime:
+          // anchor at safeNow instead of re-emitting a past setValueAtTime that
+          // Blink would clamp/drop, then ramp linearly to holdValue at time.
+          const nowValue = inspectTimelineAt(entry, safeNow).value;
+          try {
+            if (typeof entry.binding.param.setValueAtTime === 'function') {
+              entry.binding.param.setValueAtTime(nowValue, safeNow);
+            }
+            if (typeof entry.binding.param.linearRampToValueAtTime === 'function') {
+              entry.binding.param.linearRampToValueAtTime(holdValue, time);
+            }
+            if (typeof entry.binding.param.setValueAtTime === 'function') {
+              entry.binding.param.setValueAtTime(holdValue, time);
+            }
+          } catch (_) {}
+          entry.events = surviving.filter(event => event.time < safeNow - VALUE_EPSILON);
+          entry.events.push(
+            { kind: 'set', time: safeNow, value: nowValue },
+            { kind: 'ramp', time, value: holdValue },
+            { kind: 'set', time, value: holdValue },
+          );
+        } else {
+          // Cancelling right at/before currentTime: audio up to now has already
+          // rendered; pin holdValue at time without touching past timestamps.
+          try {
+            if (typeof entry.binding.param.setValueAtTime === 'function') {
+              entry.binding.param.setValueAtTime(holdValue, time);
+            }
+          } catch (_) {}
+          entry.events = surviving;
+          entry.events.push({ kind: 'set', time, value: holdValue });
         }
-        if (typeof entry.binding.param.linearRampToValueAtTime === 'function') {
-          entry.binding.param.linearRampToValueAtTime(holdValue, time);
-        }
-      } catch (_) {}
+      } else {
+        // Restore the elapsed part of the ramp, then hold its interpolated value
+        // at `time`.
+        try {
+          if (typeof entry.binding.param.setValueAtTime === 'function') {
+            entry.binding.param.setValueAtTime(interruptedRamp.startValue, interruptedRamp.startTime);
+          }
+          if (typeof entry.binding.param.linearRampToValueAtTime === 'function') {
+            entry.binding.param.linearRampToValueAtTime(holdValue, time);
+          }
+          if (typeof entry.binding.param.setValueAtTime === 'function') {
+            entry.binding.param.setValueAtTime(holdValue, time);
+          }
+        } catch (_) {}
+        entry.events = surviving;
+        entry.events.push(
+          { kind: 'ramp', time, value: holdValue },
+          { kind: 'set', time, value: holdValue },
+        );
+      }
     } else {
       try {
         if (typeof entry.binding.param.setValueAtTime === 'function') {
           entry.binding.param.setValueAtTime(holdValue, time);
         }
       } catch (_) {}
+      entry.events = surviving;
+      entry.events.push({ kind: 'set', time, value: holdValue });
     }
+    pruneEntryEvents(entry);
     entry.lastTime = time;
     entry.lastValue = holdValue;
     entry.originValue = holdValue;
@@ -831,8 +958,10 @@ const collectEmissionPoints = (
   windowStartStep: number,
   windowEndStep: number,
   windowEndTime: number,
+  maxEndStep?: number,
 ): EmissionPoint[] => {
   const clipEndStep = clip.clipStartStep + clip.clipLengthSteps;
+  const effectiveClipEnd = maxEndStep !== undefined ? Math.min(clipEndStep, maxEndStep) : clipEndStep;
   const emitStart = Math.max(windowStartStep, clip.clipStartStep);
   const points: EmissionPoint[] = [];
 
@@ -866,7 +995,7 @@ const collectEmissionPoints = (
     const x = Number(point.x);
     if (!Number.isFinite(x)) continue;
     const step = clip.clipStartStep + Math.max(0, Math.min(1, x)) * clip.clipLengthSteps;
-    if (step > emitStart && step <= windowEndStep && step < clipEndStep) anchors.push(step);
+    if (step > emitStart && step <= windowEndStep && step < effectiveClipEnd) anchors.push(step);
   }
   anchors.sort((a, b) => a - b);
 
@@ -876,41 +1005,30 @@ const collectEmissionPoints = (
     pushPoint(step, normalized, audioTimeForStep(step, request));
   }
 
-  // Where the ramp after the window's last point goes.
-  //
-  // A linear segment is exact as ONE `linearRampToValueAtTime`, so the target is
-  // the next curve anchor (or the clip end), not the window edge. That keeps the
-  // curve correct even if a step window is never scheduled, and it costs a single
-  // event instead of one per window.
-  //
-  // A tensioned segment cannot be expressed by one straight ramp, so the target
-  // stays at the window edge and `flattenTensionedSegments` replaces the eased
-  // span with sub-ramps; the following window continues from the edge value.
-  // The next anchor beyond this window, from the *whole* curve (not only the
-  // anchors that fell inside the window), falling back to the clip's end.
   const curveAnchorSteps = clip.points
     .map(point => Number(point.x))
     .filter(x => Number.isFinite(x))
     .map(x => clip.clipStartStep + Math.max(0, Math.min(1, x)) * clip.clipLengthSteps)
     .sort((a, b) => a - b);
-  const nextAnchorBeyondWindow = curveAnchorSteps.find(step => step > windowEndStep + 1e-9)
-    ?? (clipEndStep > windowEndStep ? clipEndStep : undefined);
+  const nextAnchorBeyondWindow = curveAnchorSteps.find(step => step > windowEndStep + 1e-9 && step < effectiveClipEnd)
+    ?? (effectiveClipEnd > windowEndStep ? effectiveClipEnd : undefined);
 
-  const tensionAtEdge = tensionCoveringStep(clip, Math.min(windowEndStep, clipEndStep - 1e-9));
+  const tensionAtEdge = tensionCoveringStep(clip, Math.min(windowEndStep, Math.max(emitStart, effectiveClipEnd - 1e-9)));
   // A linear segment is exact as one ramp, so it reaches the next anchor even if
-  // that anchor is several steps past this window. A tensioned segment is
-  // flattened inside the window instead, so it stops at the window edge and the
-  // following window continues from there.
+  // that anchor is several steps past this window (clamped by maxEndStep if active).
+  // A tensioned segment is flattened inside the window instead, so it stops at the
+  // window edge and the following window continues from there.
   const reach = tensionAtEdge === 0
     ? (nextAnchorBeyondWindow ?? windowEndStep)
     : windowEndStep;
 
-  if (reach >= clipEndStep) {
+  const clampedReach = Math.min(reach, effectiveClipEnd);
+  if (clampedReach >= clipEndStep) {
     pushPoint(clipEndStep, interpolateCurve(clip.points as AutomationPointLike[], 1), audioTimeForStep(clipEndStep, request));
-  } else if (reach > emitStart) {
-    const reachNormalized = valueAtStep(clip, reach);
-    if (reachNormalized !== null) {
-      pushPoint(reach, reachNormalized, audioTimeForStep(reach, request));
+  } else if (clampedReach > emitStart) {
+    const reachNormalized = interpolateCurve(clip.points as AutomationPointLike[], normalizedX(clip, clampedReach));
+    if (Number.isFinite(reachNormalized)) {
+      pushPoint(clampedReach, reachNormalized, audioTimeForStep(clampedReach, request));
     }
   }
   void windowEndTime;
@@ -986,13 +1104,36 @@ const flattenTensionedSegments = (
     // Consume the points this segment spans; they are re-emitted from the easing.
     while (pointIndex < points.length && points[pointIndex]!.step <= toStep + 1e-9) pointIndex += 1;
 
-    for (let division = 1; division <= divisions; division += 1) {
+    const emitStart = Math.max(fromStep, windowStartStep);
+    const emitEnd = Math.min(toStep, windowEndStep);
+    if (emitEnd >= emitStart - 1e-9 && emitStart <= windowEndStep + 1e-9) {
+      const startValue = interpolateCurve([from, to], Math.max(0, Math.min(1, (emitStart - fromStep) / (toStep - fromStep))));
+      if (Number.isFinite(startValue)) {
+        output.push({
+          step: emitStart,
+          time: Math.max(request.anchorAudioTime, audioTimeForStep(emitStart, request)),
+          value: startValue,
+        });
+      }
+    }
+
+    for (let division = 1; division < divisions; division += 1) {
       const step = fromStep + ((toStep - fromStep) * division) / divisions;
-      if (step < windowStartStep - 1e-9 || step > windowEndStep + 1e-9) continue;
-      if (step <= fromStep) continue;
+      if (step <= emitStart + 1e-9 || step >= emitEnd - 1e-9) continue;
       const value = interpolateCurve([from, to], (step - fromStep) / (toStep - fromStep));
       if (!Number.isFinite(value)) continue;
       output.push({ step, time: audioTimeForStep(step, request), value });
+    }
+
+    if (emitEnd > emitStart + 1e-9 && emitEnd >= windowStartStep - 1e-9 && emitEnd <= windowEndStep + 1e-9) {
+      const endValue = interpolateCurve([from, to], Math.max(0, Math.min(1, (emitEnd - fromStep) / (toStep - fromStep))));
+      if (Number.isFinite(endValue)) {
+        output.push({
+          step: emitEnd,
+          time: audioTimeForStep(emitEnd, request),
+          value: endValue,
+        });
+      }
     }
   }
   // Anything after the last flattened segment keeps its original point.

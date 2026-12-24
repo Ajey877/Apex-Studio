@@ -14,9 +14,10 @@ export class LimiterEffect implements AudioEffect {
   private readonly limiter: DynamicsCompressorNode;
   private readonly dry: GainNode;
   private readonly wet: GainNode;
+  private readonly preCeiling: GainNode;
   private readonly finalCeiling: WaveShaperNode;
+  private readonly postCeiling: GainNode;
   private disposed = false;
-  private ceilingLinear = 1;
 
   constructor(
     private readonly context: AudioContext,
@@ -29,9 +30,13 @@ export class LimiterEffect implements AudioEffect {
     this.validate('ceiling', ceilingDb); this.validate('release', releaseSeconds); this.validate('drive', driveDb); this.validate('mix', mix);
     this.input = context.createGain(); this.output = context.createGain(); this.drive = context.createGain();
     this.limiter = context.createDynamicsCompressor(); this.dry = context.createGain(); this.wet = context.createGain();
+    this.preCeiling = context.createGain();
     this.finalCeiling = context.createWaveShaper();
+    this.postCeiling = context.createGain();
+    this.installUnityCeilingCurve();
     this.limiter.threshold.value = ceilingDb; this.limiter.knee.value = 0; this.limiter.ratio.value = 20; this.limiter.attack.value = 0.001; this.limiter.release.value = releaseSeconds;
-    this.input.connect(this.dry); this.dry.connect(this.finalCeiling); this.input.connect(this.drive); this.drive.connect(this.limiter); this.limiter.connect(this.wet); this.wet.connect(this.finalCeiling); this.finalCeiling.connect(this.output);
+    this.input.connect(this.dry); this.dry.connect(this.preCeiling); this.input.connect(this.drive); this.drive.connect(this.limiter); this.limiter.connect(this.wet); this.wet.connect(this.preCeiling);
+    this.preCeiling.connect(this.finalCeiling); this.finalCeiling.connect(this.postCeiling); this.postCeiling.connect(this.output);
     this.setParameter('ceiling', ceilingDb, context.currentTime); this.setParameter('release', releaseSeconds, context.currentTime); this.setParameter('drive', driveDb, context.currentTime); this.setParameter('mix', mix, context.currentTime);
   }
 
@@ -47,7 +52,11 @@ export class LimiterEffect implements AudioEffect {
     this.assertAlive();
     if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
     switch (name) {
-      case 'ceiling': this.limiter.threshold.cancelScheduledValues(time); return;
+      case 'ceiling':
+        this.limiter.threshold.cancelScheduledValues(time);
+        this.preCeiling.gain.cancelScheduledValues(time);
+        this.postCeiling.gain.cancelScheduledValues(time);
+        return;
       case 'release': this.limiter.release.cancelScheduledValues(time); return;
       case 'drive': this.drive.gain.cancelScheduledValues(time); return;
       case 'mix':
@@ -62,9 +71,23 @@ export class LimiterEffect implements AudioEffect {
     this.assertAlive(); assertFiniteEffectParameter(name, value); if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.'); this.validate(name, value);
     switch (name) {
       case 'ceiling': {
-        if (mode === 'ramp') this.limiter.threshold.linearRampToValueAtTime(value, time);
-        else this.limiter.threshold.setValueAtTime(value, time);
-        this.ceilingLinear = Math.pow(10, value / 20); this.updateCeilingCurve(); return;
+        const ceilingLinear = Math.pow(10, value / 20);
+        const inverseLinear = 1 / ceilingLinear;
+        if (mode === 'ramp') {
+          this.limiter.threshold.linearRampToValueAtTime(value, time);
+          if (typeof this.preCeiling.gain.exponentialRampToValueAtTime === 'function') {
+            this.preCeiling.gain.exponentialRampToValueAtTime(inverseLinear, time);
+            this.postCeiling.gain.exponentialRampToValueAtTime(ceilingLinear, time);
+          } else {
+            this.preCeiling.gain.linearRampToValueAtTime(inverseLinear, time);
+            this.postCeiling.gain.linearRampToValueAtTime(ceilingLinear, time);
+          }
+        } else {
+          this.limiter.threshold.setValueAtTime(value, time);
+          this.preCeiling.gain.setValueAtTime(inverseLinear, time);
+          this.postCeiling.gain.setValueAtTime(ceilingLinear, time);
+        }
+        return;
       }
       case 'release': {
         if (mode === 'ramp') this.limiter.release.linearRampToValueAtTime(value, time);
@@ -90,11 +113,30 @@ export class LimiterEffect implements AudioEffect {
     }
   }
 
-  dispose(): void { if (this.disposed) return; this.disposed = true; this.input.disconnect(); this.drive.disconnect(); this.limiter.disconnect(); this.dry.disconnect(); this.wet.disconnect(); this.finalCeiling.disconnect(); this.output.disconnect(); }
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.input.disconnect();
+    this.drive.disconnect();
+    this.limiter.disconnect();
+    this.dry.disconnect();
+    this.wet.disconnect();
+    this.preCeiling.disconnect();
+    this.finalCeiling.disconnect();
+    this.postCeiling.disconnect();
+    this.output.disconnect();
+  }
 
-  private updateCeilingCurve(): void {
-    const n = 2049; const curve = new Float32Array(n); const max = 4; const c = this.ceilingLinear;
-    for (let i = 0; i < n; i++) { const x = (i / (n - 1)) * 2 * max - max; curve[i] = Math.max(-c, Math.min(c, x)); }
+  private installUnityCeilingCurve(): void {
+    // Web Audio WaveShaperNode maps input domain [-1, 1] linearly across the
+    // curve array and clamps |x| >= 1 to the endpoints. An identity curve on
+    // [-1, 1] paired with preCeiling (1 / c(t)) and postCeiling (c(t)) keeps
+    // passband gain strictly 1.000000 while dynamically hard-limiting at ±c(t).
+    const n = 4097;
+    const curve = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      curve[i] = (i / (n - 1)) * 2 - 1;
+    }
     this.finalCeiling.curve = curve;
     this.finalCeiling.oversample = '4x';
   }
