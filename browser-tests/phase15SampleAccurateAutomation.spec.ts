@@ -833,9 +833,11 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       }
       const resumeCallTime = ctx.currentTime;
       e.play([], [dcClip, autoClip], 'song', undefined, tracks);
-      const resumeOrigin = e.transport.clockOrigin;
+      // clockOrigin on resume is extrapolated back to timeline t=0; getClockSegments()[0].audioStartSeconds
+      // is the exact audio-clock timestamp when the resumed segment begins advancing (+START_LEAD_SECONDS).
+      const resumeFirstAudioTime = e.transport.getClockSegments()[0]?.audioStartSeconds ?? (resumeCallTime + 0.03);
 
-      while (ctx.currentTime < resumeOrigin + 0.50) {
+      while (ctx.currentTime < resumeFirstAudioTime + 0.50) {
         await new Promise(r => setTimeout(r, 15));
       }
       capturing = false;
@@ -844,9 +846,9 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       const pcmA = assemble();
       const prePause = windowStats(pcmA.pcm, pcmA.startFrame, originA + 0.05, pauseTime - 0.015);
       const pausedWin = windowStats(pcmA.pcm, pcmA.startFrame, pauseTime + 0.03, resumeCallTime - 0.01);
-      // During START_LEAD_SECONDS ([resumeCallTime+0.005, resumeOrigin-0.002]), clip re-triggers at pinned paused level
-      const resumeHoldWin = windowStats(pcmA.pcm, pcmA.startFrame, resumeCallTime + 0.006, resumeOrigin - 0.002);
-      const postResumeRamp = windowStats(pcmA.pcm, pcmA.startFrame, resumeOrigin + 0.02, resumeOrigin + 0.46);
+      // During START_LEAD_SECONDS ([resumeCallTime+0.006, resumeFirstAudioTime-0.002]), clip re-triggers at pinned paused level
+      const resumeHoldWin = windowStats(pcmA.pcm, pcmA.startFrame, resumeCallTime + 0.006, resumeFirstAudioTime - 0.002);
+      const postResumeRamp = windowStats(pcmA.pcm, pcmA.startFrame, resumeFirstAudioTime + 0.02, resumeFirstAudioTime + 0.46);
 
       // --- Part B: Live setBpm(120 -> 240) mid-ramp ---
       e.stop();
@@ -1289,7 +1291,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
           id: 1,
           name: 'Limiter Bus',
           color: '#10b981',
-          volume: 0.8, // mixerVolumeFromNormalized(0.8) = 1.0 unity!
+          volume: 1, // MixerTrack.volume is direct linear gain (1.0 = 0 dB unity)
           pan: 0,
           mute: false,
           solo: false,
@@ -1309,7 +1311,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       ];
       const tracksBypassed: any[] = [
         { id: 0, name: 'Master', color: '#3b82f6', volume: 1, pan: 0, mute: false, solo: false, fxSlots: [], peakL: 0, peakR: 0 },
-        { id: 1, name: 'Dry Bus', color: '#10b981', volume: 0.8, pan: 0, mute: false, solo: false, fxSlots: [], peakL: 0, peakR: 0 },
+        { id: 1, name: 'Dry Bus', color: '#10b981', volume: 1, pan: 0, mute: false, solo: false, fxSlots: [], peakL: 0, peakR: 0 },
       ];
 
       // --- Part A: Passband unity at 0 dB ceiling & live/offline sub-threshold sweep parity ---
@@ -1349,7 +1351,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       e.setMasterVolume(1);
       e.setMasteringState({ ...masteringDefaults, enabled: false });
       e.sampleBuffers = new Map();
-      e.setSampleBuffer('p15-lim-quiet-buf', makeStereoSine(4.5, 0.15, 1000));
+      e.setSampleBuffer('p15-lim-quiet-buf', makeStereoSine(4.5, 0.08, 1000));
       const passbandTracks = tracksWithLimiter(0);
 
       blocks = [];
@@ -1615,7 +1617,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
         residualMsB,
         passbandQuarters,
         offlinePassbandQuarters,
-        expectedUnityRms: 0.15 / Math.SQRT2,
+        expectedUnityRms: 0.08 / Math.SQRT2,
         liveClamped,
         liveOpen,
         exportClamped,
@@ -1631,10 +1633,10 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
 
     expect(guard.getErrors(), 'Unexpected browser runtime errors').toEqual([]);
 
-    // Part A: Exact passband unity at 0 dB ceiling (Quarter 0: 0.15 sine RMS ≈ 0.10607)
+    // Part A: Exact passband unity at 0 dB ceiling (Quarter 0: 0.08 sine RMS ≈ 0.05657)
     // plus sub-threshold sweep parity across 0 -> -12 -> -3 dB matching offline LimiterEffect
     expect(res.passbandQuarters[0].finite).toBe(true);
-    expect(res.passbandQuarters[0].peak).toBeLessThanOrEqual(0.16);
+    expect(res.passbandQuarters[0].peak).toBeLessThanOrEqual(0.088);
     expect(Math.abs(res.passbandQuarters[0].rms - res.expectedUnityRms)).toBeLessThan(0.003);
     for (let i = 0; i < res.passbandQuarters.length; i += 1) {
       const liveQ = res.passbandQuarters[i];
