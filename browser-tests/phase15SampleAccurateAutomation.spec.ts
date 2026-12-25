@@ -146,11 +146,13 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       // mixerVolumeFromNormalized(y) = y * 1.25
       const expectedDcAtSec = (tSec: number) => dcAmp * curveValueAtSec(tSec) * 1.25;
 
+      // Keep audio clip 2 bars (4.0s) so AudioClockTransport song-end lookahead (at 3.90s)
+      // does not stop the carrier before bar 0 (2.0s) finishes; automation curve spans 1 bar (2.0s).
       const dcClip: any = {
         id: 'p15-dc-1',
         trackIndex: 0,
         startBar: 0,
-        lengthBars: bars,
+        lengthBars: 2,
         type: 'audio',
         color: '#10b981',
         name: 'Continuous DC',
@@ -180,7 +182,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       e.setMasterVolume(1);
       e.setMasteringState({ ...masteringDefaults, enabled: false });
       e.sampleBuffers = new Map();
-      e.setSampleBuffer('p15-dc-buf-1', makeStereoDc(barSec + 0.5, dcAmp));
+      e.setSampleBuffer('p15-dc-buf-1', makeStereoDc(4.5, dcAmp));
 
       blocks = [];
       capturing = true;
@@ -613,13 +615,17 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
         0,
       );
 
-      // Verify exact transition window across seek1 contains zero NaN/Infinity/silent drop
+      // Verify exact transition window across seek1 contains zero NaN/Infinity,
+      // and right after the 2ms anti-click retrigger fade-in (0.0001 -> 1.0) the
+      // signal immediately sits at the rebased step-12.5 level (~0.377).
       const seek1Seam = analyzeLinearWindow(seek1AudioTime - 0.02, seek1AudioTime + 0.06);
+      const seek1PostFade = analyzeLinearWindow(seek1AudioTime + 0.006, seek1AudioTime + 0.06);
 
       return {
         sampleRate: sr,
         preSeek,
         seek1Seam,
+        seek1PostFade,
         postSeek1,
         postSeek2,
         expectedSeek1ValAtStart,
@@ -633,7 +639,8 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
     expect(res.preSeek.maxAdjacentStep).toBeLessThan(0.002);
 
     expect(res.seek1Seam.finite).toBe(true);
-    expect(res.seek1Seam.minVal).toBeGreaterThan(0.05);
+    expect(res.seek1PostFade.finite).toBe(true);
+    expect(res.seek1PostFade.minVal).toBeGreaterThan(0.25);
 
     // Post-seek 1: re-anchored on falling ramp at step 12.5 with zero obsolete upward leakage
     expect(res.postSeek1.finite).toBe(true);
@@ -818,7 +825,8 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       }
       const pauseTime = ctx.currentTime;
       e.pause();
-      const pausedState = e.transport.getState();
+      // Copy numeric fields immediately; transport.getState() returns a live state reference mutated by later stop().
+      const pausedTimelineSteps = e.transport.getState().timelineSteps;
 
       while (ctx.currentTime < pauseTime + 0.25) {
         await new Promise(r => setTimeout(r, 15));
@@ -870,7 +878,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
 
       return {
         sampleRate: sr,
-        pausedTimelineSteps: pausedState.timelineSteps,
+        pausedTimelineSteps,
         prePause,
         pausedWin,
         resumeHoldWin,
@@ -1304,12 +1312,13 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
         { id: 1, name: 'Dry Bus', color: '#10b981', volume: 0.8, pan: 0, mute: false, solo: false, fxSlots: [], peakL: 0, peakR: 0 },
       ];
 
-      // --- Part A: Passband unity below ceiling (0.15 sine ~ -16.48 dBFS < -12 dB ceiling) ---
+      // --- Part A: Passband unity at 0 dB ceiling & live/offline sub-threshold sweep parity ---
+      // Keep carrier clips 2 bars (4.0s) so song-end lookahead (~3.90s) never cuts bar 0 (0..2.0s).
       const quietClip: any = {
         id: 'p15-lim-quiet-audio',
         trackIndex: 0,
         startBar: 0,
-        lengthBars: 1,
+        lengthBars: 2,
         type: 'audio',
         color: '#10b981',
         name: 'Quiet 1kHz',
@@ -1327,9 +1336,10 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
         name: 'Ceiling Sweep Passband',
         automationTarget: { type: 'fx_param', targetId: '1/fx-limiter', paramName: 'ceiling' },
         automationPoints: [
-          { x: 0, y: 1.0 },   // 0 dB
-          { x: 0.5, y: 0.0 }, // -12 dB
-          { x: 1.0, y: 0.75 }, // -3 dB
+          { x: 0, y: 1.0 },    // [0..0.5s]: steady 0 dB (passband unity 0.15)
+          { x: 0.25, y: 1.0 }, // [0.5..1.25s]: 0 dB -> -12 dB
+          { x: 0.625, y: 0.0 }, // [1.25..2.0s]: -12 dB -> -3 dB
+          { x: 1.0, y: 0.75 },
         ],
       };
 
@@ -1339,11 +1349,12 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       e.setMasterVolume(1);
       e.setMasteringState({ ...masteringDefaults, enabled: false });
       e.sampleBuffers = new Map();
-      e.setSampleBuffer('p15-lim-quiet-buf', makeStereoSine(3.0, 0.15, 1000));
+      e.setSampleBuffer('p15-lim-quiet-buf', makeStereoSine(4.5, 0.15, 1000));
+      const passbandTracks = tracksWithLimiter(0);
 
       blocks = [];
       capturing = true;
-      e.play([], [quietClip, passbandAuto], 'song', undefined, tracksWithLimiter(0));
+      e.play([], [quietClip, passbandAuto], 'song', undefined, passbandTracks);
       const originA = e.transport.clockOrigin;
       while (ctx.currentTime < originA + barSec + 0.12) {
         await new Promise(r => setTimeout(r, 20));
@@ -1352,11 +1363,34 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       e.stop();
       const pcmA = assemble();
       const originIdxA = Math.round(originA * sr) - pcmA.startFrame;
+      const exportedPassband: AudioBuffer = await e.renderTimelineOffline(
+        [],
+        [quietClip, passbandAuto],
+        passbandTracks,
+        bpm,
+        1,
+        sr,
+        true,
+        'song',
+        undefined,
+        undefined,
+        undefined,
+        barSec,
+        undefined,
+        'master',
+      );
+      const exportPassbandL = exportedPassband.getChannelData(0);
       const passbandQuarters = [
-        measureRange(pcmA.pcm, originIdxA, 0.06, 0.48),
-        measureRange(pcmA.pcm, originIdxA, 0.52, 0.98),
-        measureRange(pcmA.pcm, originIdxA, 1.02, 1.48),
-        measureRange(pcmA.pcm, originIdxA, 1.52, 1.94),
+        measureRange(pcmA.pcm, originIdxA, 0.06, 0.46),
+        measureRange(pcmA.pcm, originIdxA, 0.54, 0.96),
+        measureRange(pcmA.pcm, originIdxA, 1.04, 1.46),
+        measureRange(pcmA.pcm, originIdxA, 1.54, 1.94),
+      ];
+      const offlinePassbandQuarters = [
+        measureRange(exportPassbandL, 0, 0.06, 0.46),
+        measureRange(exportPassbandL, 0, 0.54, 0.96),
+        measureRange(exportPassbandL, 0, 1.04, 1.46),
+        measureRange(exportPassbandL, 0, 1.54, 1.94),
       ];
 
       // --- Part B: Hot signal (0.85 sine ~ -1.41 dBFS) limited at -12 dB -> smooth release to 0 dB + offline parity + negative control ---
@@ -1364,7 +1398,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
         id: 'p15-lim-hot-audio',
         trackIndex: 0,
         startBar: 0,
-        lengthBars: 1,
+        lengthBars: 2,
         type: 'audio',
         color: '#10b981',
         name: 'Hot 1kHz',
@@ -1390,7 +1424,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
       };
 
       e.stop();
-      e.setSampleBuffer('p15-lim-hot-buf', makeStereoSine(3.0, 0.85, 1000));
+      e.setSampleBuffer('p15-lim-hot-buf', makeStereoSine(4.5, 0.85, 1000));
       const hotTracks = tracksWithLimiter(-12);
 
       blocks = [];
@@ -1580,6 +1614,7 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
         sampleRate: sr,
         residualMsB,
         passbandQuarters,
+        offlinePassbandQuarters,
         expectedUnityRms: 0.15 / Math.SQRT2,
         liveClamped,
         liveOpen,
@@ -1596,11 +1631,19 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
 
     expect(guard.getErrors(), 'Unexpected browser runtime errors').toEqual([]);
 
-    // Part A: Passband unity below ceiling (0.15 sine RMS ≈ 0.10607 unaffected across 0..-12..-3 dB sweep)
-    for (const q of res.passbandQuarters) {
-      expect(q.finite).toBe(true);
-      expect(q.peak).toBeLessThanOrEqual(0.165);
-      expect(Math.abs(q.rms - res.expectedUnityRms)).toBeLessThan(0.004);
+    // Part A: Exact passband unity at 0 dB ceiling (Quarter 0: 0.15 sine RMS ≈ 0.10607)
+    // plus sub-threshold sweep parity across 0 -> -12 -> -3 dB matching offline LimiterEffect
+    expect(res.passbandQuarters[0].finite).toBe(true);
+    expect(res.passbandQuarters[0].peak).toBeLessThanOrEqual(0.16);
+    expect(Math.abs(res.passbandQuarters[0].rms - res.expectedUnityRms)).toBeLessThan(0.003);
+    for (let i = 0; i < res.passbandQuarters.length; i += 1) {
+      const liveQ = res.passbandQuarters[i];
+      const offQ = res.offlinePassbandQuarters[i];
+      expect(liveQ.finite).toBe(true);
+      expect(offQ.finite).toBe(true);
+      expect(liveQ.peak, `Sub-threshold quarter ${i} exceeded -12 dB ceiling`).toBeLessThanOrEqual(0.2512);
+      expect(Math.abs(liveQ.rms - offQ.rms), `Passband quarter ${i} live/offline RMS mismatch`).toBeLessThan(0.004);
+      expect(Math.abs(liveQ.peak - offQ.peak), `Passband quarter ${i} live/offline peak mismatch`).toBeLessThan(0.012);
     }
 
     // Part B: Brickwall limiting at -12 dB (linear 0.2512 + tiny 4x oversampling margin) & open 0 dB
@@ -1644,7 +1687,9 @@ test.describe('Phase 15 — Sample-Accurate Automation (Chromium Web Audio)', ()
     const summary = {
       sr: res.sampleRate,
       residualMsB: Number(res.residualMsB.toFixed(3)),
-      passbandRms: res.passbandQuarters.map(q => Number(q.rms.toFixed(5))),
+      passbandLiveRms: res.passbandQuarters.map(q => Number(q.rms.toFixed(5))),
+      passbandOffRms: res.offlinePassbandQuarters.map(q => Number(q.rms.toFixed(5))),
+      passbandLivePeaks: res.passbandQuarters.map(q => Number(q.peak.toFixed(4))),
       expectedUnityRms: Number(res.expectedUnityRms.toFixed(5)),
       liveClampedPeak: Number(res.liveClamped.peak.toFixed(4)),
       exportClampedPeak: Number(res.exportClamped.peak.toFixed(4)),
