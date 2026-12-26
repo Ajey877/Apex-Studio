@@ -31,6 +31,13 @@ import { PlaylistTrack, PlaylistClip, Pattern, Channel, AutomationTargetType, Ar
 import type { AutomationRecordingMode } from '../types/daw';
 import { AUTOMATION_RECORDING_MODES } from '../types/daw';
 import { audioEngine, resolvePlaylistClipLoopLengthSteps } from '../audio/audioEngine';
+import {
+  CLIP_GAIN_MAX_DB,
+  CLIP_GAIN_MIN_DB,
+  CLIP_GAIN_STEP_DB,
+  formatClipGainDb,
+  normalizeClipGainDb,
+} from '../audio/clipGain';
 import { orderClipsForTakeRendering } from '../audio/takeLaneManager';
 import { findLaneBouncePatternClip, resolvePlaylistBounceTarget } from './playlistBounceTarget';
 import { isFullPatternPlaylistClip, resolvePlaylistClipChannels, findPatternForClip, resolveClipChannelContent, resolvePatternChannelContent, withPatternChannelContent } from '../state/patternContent';
@@ -51,6 +58,7 @@ import {
 import {
   createFullPatternPlaylistClip,
   setPlaylistClipPattern,
+  setPlaylistClipGainDb,
   deletePlaylistClip,
   duplicatePlaylistClip,
   movePlaylistClip,
@@ -281,6 +289,149 @@ const AUTOMATION_MODE_DESCRIPTIONS: Record<AutomationRecordingMode, string> = {
 
 export const automationModeDescription = (mode: AutomationRecordingMode): string =>
   AUTOMATION_MODE_DESCRIPTIONS[mode] ?? AUTOMATION_MODE_DESCRIPTIONS.read;
+
+/**
+ * Keys that step a native range input. The first press opens the keyboard
+ * interaction; repeats only adjust the value, grouped until blur.
+ */
+const CLIP_GAIN_ADJUSTMENT_KEYS = new Set([
+  'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown',
+]);
+
+/**
+ * Phase 17 — non-destructive per-audio-clip gain for the selection inspector.
+ *
+ * A compact slider (keyboard-operable natively: focus it and use the arrow
+ * keys for exact 0.1 dB steps). Unity is explicit: at 0.0 dB the readout
+ * says "(unity)"; away from unity a reset button returns the clip to
+ * exactly 0.0 dB.
+ *
+ * History grouping (`App.handlePlaylistInteractionStart/End` defers the
+ * commit while active, then records ONE 'Playlist interaction' entry):
+ * pointer drags and keyboard runs are independent modalities that share a
+ * single strictly-paired start/end. Focus alone starts nothing — a mouse
+ * click leaves the slider focused after pointer-up, so the first arrow-key
+ * press must open a FRESH keyboard interaction (grouped until blur) rather
+ * than relying on a focus event that will never fire again. Pointer-up
+ * ends only the pointer modality; the interaction commits when the last
+ * active modality ends (pointer-up/cancel, or blur for keyboard).
+ * `pointercancel`, a window-level pointer-up outside the slider, and
+ * unmount all terminate the pointer modality so the App-level interaction
+ * lock can never be left stuck active.
+ */
+export const ClipGainControl: React.FC<{
+  gainDb?: number;
+  onSetGainDb: (gainDb: number) => void;
+  onInteractionStart?: () => void;
+  onInteractionEnd?: () => void;
+}> = ({ gainDb, onSetGainDb, onInteractionStart, onInteractionEnd }) => {
+  const db = normalizeClipGainDb(gainDb);
+  const isUnity = db === 0;
+
+  const interactionStartedRef = useRef(false);
+  const pointerActiveRef = useRef(false);
+  const keyboardActiveRef = useRef(false);
+  const onInteractionStartRef = useRef(onInteractionStart);
+  onInteractionStartRef.current = onInteractionStart;
+  const onInteractionEndRef = useRef(onInteractionEnd);
+  onInteractionEndRef.current = onInteractionEnd;
+
+  const beginInteraction = () => {
+    if (interactionStartedRef.current) return;
+    interactionStartedRef.current = true;
+    onInteractionStartRef.current?.();
+  };
+  const endInteractionIfIdle = () => {
+    if (!interactionStartedRef.current) return;
+    if (pointerActiveRef.current || keyboardActiveRef.current) return;
+    interactionStartedRef.current = false;
+    onInteractionEndRef.current?.();
+  };
+  const endPointerModality = () => {
+    if (!pointerActiveRef.current) return;
+    pointerActiveRef.current = false;
+    endInteractionIfIdle();
+  };
+
+  // Safety net for interrupted pointer interactions: a pointer released
+  // outside the slider (or cancelled by the browser/OS) still reaches the
+  // window, and unmounting mid-interaction (selection cleared, view switch)
+  // must release the App-level lock instead of leaving it stuck active.
+  useEffect(() => {
+    window.addEventListener('pointerup', endPointerModality);
+    window.addEventListener('pointercancel', endPointerModality);
+    return () => {
+      window.removeEventListener('pointerup', endPointerModality);
+      window.removeEventListener('pointercancel', endPointerModality);
+      if (interactionStartedRef.current) {
+        interactionStartedRef.current = false;
+        pointerActiveRef.current = false;
+        keyboardActiveRef.current = false;
+        onInteractionEndRef.current?.();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refs-only handlers are stable by construction
+  }, []);
+
+  return (
+    <span className="ml-2 flex items-center gap-1.5" data-clip-gain-control>
+      <label htmlFor="selected-clip-gain">Gain:</label>
+      <input
+        id="selected-clip-gain"
+        type="range"
+        min={CLIP_GAIN_MIN_DB}
+        max={CLIP_GAIN_MAX_DB}
+        step={CLIP_GAIN_STEP_DB}
+        value={db}
+        aria-label="Clip gain in decibels"
+        title="Clip gain — non-destructive, this clip only"
+        className="w-24 h-1 accent-[var(--apex-accent)] bg-[var(--apex-chrome-inset)] rounded cursor-pointer"
+        onPointerDown={() => {
+          pointerActiveRef.current = true;
+          beginInteraction();
+        }}
+        onPointerUp={endPointerModality}
+        onPointerCancel={endPointerModality}
+        onKeyDown={(event) => {
+          if (CLIP_GAIN_ADJUSTMENT_KEYS.has(event.key)) {
+            keyboardActiveRef.current = true;
+            beginInteraction();
+          }
+        }}
+        onBlur={() => {
+          keyboardActiveRef.current = false;
+          endInteractionIfIdle();
+        }}
+        onChange={(event) => {
+          // Fallback for adjustments that reach change without a handled
+          // keydown (assistive technology): anything not under an active
+          // pointer belongs to a keyboard session grouped until blur. The
+          // interaction is opened BEFORE publishing the value, in the same
+          // tick, so App defers this change into the grouped entry.
+          if (!pointerActiveRef.current) {
+            keyboardActiveRef.current = true;
+            beginInteraction();
+          }
+          onSetGainDb(Number(event.target.value));
+        }}
+      />
+      <strong aria-live="polite">{formatClipGainDb(db)}</strong>
+      {isUnity ? (
+        <span className="text-[var(--apex-text-3)]">(unity)</span>
+      ) : (
+        <button
+          type="button"
+          onClick={() => onSetGainDb(0)}
+          className="px-1.5 py-0.5 bg-[var(--apex-surface-3)] rounded hover:bg-[var(--apex-state-hover)]"
+          title="Reset clip gain to 0.0 dB (unity)"
+          aria-label="Reset clip gain to unity (0.0 dB)"
+        >
+          0 dB
+        </button>
+      )}
+    </span>
+  );
+};
 
 export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
   tracks,
@@ -1908,6 +2059,20 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
                 >
                   +
                 </button>
+
+                <ClipGainControl
+                  gainDb={selectedClip.gainDb}
+                  onSetGainDb={(gainDb) => {
+                    try {
+                      onUpdateClips(setPlaylistClipGainDb(clips, selectedClip.id, gainDb));
+                    } catch {
+                      setStatusMessage('Clip gain could not be applied to that clip.');
+                      setTimeout(() => setStatusMessage(null), 2000);
+                    }
+                  }}
+                  onInteractionStart={() => onPlaylistInteractionStart?.('move')}
+                  onInteractionEnd={() => onPlaylistInteractionEnd?.()}
+                />
               </div>
             )}
 

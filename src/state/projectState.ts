@@ -13,6 +13,7 @@ import { normalizeChannelMidiOutputRouting } from '../audio/midiOutputScheduler'
 import { normalizeAutomationModes } from '../audio/automationRecording';
 import { MixerRoutingGraph } from '../audio/mixerRouting';
 import { normalizePlaylistLoopForPersistence } from '../music/playlistLoop';
+import { normalizeClipGainDb as normalizeClipGainDbValue } from '../audio/clipGain';
 
 /**
  * Phase 79: default Gross Beat gate state used when the persisted project has
@@ -310,6 +311,26 @@ function stripObsoleteMixerTrackFields<T extends { stereoWidth?: unknown; sidech
     next.sidechain = normalizeSidechainSettings(sc);
   }
   return next as T;
+}
+
+/**
+ * Phase 17 — per-audio-clip gain at the persistence boundary.
+ *
+ * Audio clips: a present `gainDb` is clamped/rounded by the single contract in
+ * `src/audio/clipGain.ts` (invalid or non-finite resolves to 0 dB); an absent
+ * property stays absent, so a legacy document normalizes to exactly the shape
+ * it had before Phase 17 and re-saves without inventing the field. Pattern and
+ * automation clips never carry the value into normalized state — gain is
+ * meaningful only for audio clips, so a stray hand-edited `gainDb` on another
+ * clip type is dropped here rather than surviving as inert data.
+ */
+function normalizePlaylistClipGain(clip: PlaylistClip): PlaylistClip {
+  if (!('gainDb' in clip) || clip.gainDb === undefined) return clip;
+  if (clip.type !== 'audio') {
+    const { gainDb: _dropped, ...rest } = clip;
+    return rest;
+  }
+  return { ...clip, gainDb: normalizeClipGainDbValue(clip.gainDb) };
 }
 
 // Obsolete fields on PlaylistClip.
@@ -616,7 +637,8 @@ export const normalizeProjectState = (input: unknown): ProjectState => {
     playlistClips: Array.isArray(candidate.playlistClips)
       ? normalizeTakeCompRegionsInClips(
           markAudioClipsMissingBufferId(clone(candidate.playlistClips) as PlaylistClip[])
-            .map(stripObsoleteClipFields),
+            .map(stripObsoleteClipFields)
+            .map(normalizePlaylistClipGain),
         )
       : defaults.playlistClips,
     mixerTracks: (Array.isArray(candidate.mixerTracks) ? clone(candidate.mixerTracks) : defaults.mixerTracks)

@@ -31,6 +31,7 @@ import {
   type SongLoopClipInstance,
   type SongLoopSeamMetrics,
 } from './songLoopClipSeam';
+import { clipGainDbToLinear, normalizeClipGainDb } from './clipGain';
 import { resolveInaudibleTakeClipIds } from './takeLaneManager';
 import {
   createEqualPowerFadeCurve,
@@ -7938,6 +7939,67 @@ class AudioEngine {
    * clip remains authoritative and will be evaluated on the next scheduler
    * callback.
    */
+  /**
+   * Phase 17 — live clip-gain edits. Compares the previous and next clip
+   * schedules by id and, for every audio clip whose normalized gain changed,
+   * ramps the dedicated clip-level gain stage of every already-scheduled
+   * instance of that clip (including lookahead-scheduled and loop-wrap
+   * instances, and every comp segment, which shares the clip's slot key).
+   * Sources are never restarted and no other param (fade envelope, seam ramp,
+   * channel trim) is touched. Undo/redo reaches this through the same
+   * `synchronizePlaybackState` clips block, so a restored gain ramps too.
+   */
+  private rampChangedClipGains(previousClips: PlaylistClip[], nextClips: PlaylistClip[]): void {
+    if (this.isOfflineRendering || !this.ctx || this.activeClipInstances.size === 0) return;
+    const now = typeof this.ctx.currentTime === 'number' && Number.isFinite(this.ctx.currentTime)
+      ? this.ctx.currentTime
+      : 0;
+    const previousById = new Map(previousClips.map(clip => [clip.id, clip]));
+    for (const nextClip of nextClips) {
+      if (nextClip.type !== 'audio' || !nextClip.id) continue;
+      const previousDb = normalizeClipGainDb(previousById.get(nextClip.id)?.gainDb);
+      if (previousById.get(nextClip.id)?.type !== 'audio' && previousById.has(nextClip.id)) continue;
+      const nextDb = normalizeClipGainDb(nextClip.gainDb);
+      if (previousDb === nextDb) continue;
+      const linear = clipGainDbToLinear(nextDb);
+      for (const instance of this.activeClipInstances.values()) {
+        if (instance.retired || instance.clipId !== nextClip.id || !instance.clipLevelGainNode) continue;
+        this.rampClipLevelGain(instance, linear, now);
+      }
+    }
+  }
+
+  /**
+   * Ramps one instance's clip-level gain stage to `linear` without a click:
+   * an instance that has not started yet (lookahead/wrap scheduling) has its
+   * initial value retimed in place; a sounding instance glides with
+   * `setTargetAtTime` (15 ms time constant), falling back to a stepped write
+   * on contexts without it. The stage param carries only writes from
+   * `scheduleClipSource` and this helper, so cancelling from `now` can never
+   * disturb the fade envelope or seam ramp on their own params.
+   */
+  private rampClipLevelGain(instance: SongLoopClipInstance, linear: number, now: number): void {
+    const node = instance.clipLevelGainNode;
+    const param = node?.gain as (AudioParam & Partial<Record<'cancelScheduledValues' | 'setTargetAtTime', unknown>>) | undefined;
+    if (!node || !param) return;
+    if (instance.startAudioTime > now + 1e-6) {
+      if (typeof param.cancelScheduledValues === 'function') {
+        (param.cancelScheduledValues as (time: number) => void).call(param, instance.startAudioTime);
+      }
+      this.applyGainToNode(node, linear, instance.startAudioTime);
+      return;
+    }
+    if (typeof param.setTargetAtTime === 'function') {
+      if (typeof param.cancelScheduledValues === 'function') {
+        (param.cancelScheduledValues as (time: number) => void).call(param, now);
+      }
+      (param.setTargetAtTime as (value: number, time: number, timeConstant: number) => void)
+        .call(param, linear, now, 0.015);
+    } else {
+      this.applyGainToNode(node, linear, now);
+    }
+  }
+
   private resetAutomationTargetsForClipChanges(previousClips: PlaylistClip[], nextClips: PlaylistClip[]): boolean {
     const now = this.ctx?.currentTime ?? 0;
     const nextActiveTargets = new Set(
@@ -8226,6 +8288,11 @@ class AudioEngine {
       // The scheduler never mutates clips; replacing this clone makes move,
       // resize, split and delete edits visible to the next scheduled step.
       const activeAutomationChanged = this.resetAutomationTargetsForClipChanges(this.activeClips, update.clips);
+      // Phase 17: ramp already-scheduled instances whose clip gain changed, so
+      // an inspector edit (or an undo/redo restore, which republishes clips
+      // through this same block) is heard immediately without restarting any
+      // source. Runs against the pre-edit schedule before it is replaced.
+      this.rampChangedClipGains(this.activeClips, update.clips);
       this.activeClips = structuredClone(update.clips);
       this.refreshInaudibleTakeClipIds();
       if (this.activePlayMode === 'song') {
@@ -9875,19 +9942,42 @@ class AudioEngine {
     }
 
     source.connect(gainNode);
+
+    // Phase 17 — dedicated per-instance clip-gain stage, inserted AFTER the
+    // fade envelope (gainNode) and BEFORE the seam/trim stages. Keeping it a
+    // separate node means the fade curves, equal-power comp crossfades and
+    // Phase 16B seam ramps scheduled on their own params are never rewritten
+    // by a gain edit, and a legacy unity-gain clip in an offline render keeps
+    // exactly the graph it had before Phase 17 (no stage node at 0 dB). Live
+    // instances always carry the stage — even at unity — so a gain edit can
+    // ramp an already-scheduled clip via `rampChangedClipGains` instead of
+    // restarting its source. The multiplier is the single contract in
+    // `clipGain.ts`; a missing gainDb resolves to exactly 1.
+    const clipGainLinear = clipGainDbToLinear(clip.gainDb);
+    let clipLevelGainNode: GainNode | null = null;
+    if ((clipGainLinear !== 1 || !this.isOfflineRendering) && typeof this.ctx.createGain === 'function') {
+      clipLevelGainNode = this.ctx.createGain();
+      this.applyGainToNode(clipLevelGainNode, clipGainLinear, startTime);
+    }
+
     const seamGainNode = !this.isOfflineRendering && typeof this.ctx.createGain === 'function'
       ? this.ctx.createGain()
       : null;
     let activeRamp = STEADY_UNITY_SEAM_RAMP;
+    let postEnvelopeNode: AudioNode = gainNode;
+    if (clipLevelGainNode) {
+      gainNode.connect(clipLevelGainNode);
+      postEnvelopeNode = clipLevelGainNode;
+    }
     if (seamGainNode) {
       if (seamContext?.seamFadeInSec && seamContext.seamFadeInSec >= MIN_SONG_LOOP_SEAM_FADE_SECONDS) {
         activeRamp = scheduleSeamFadeIn(seamGainNode.gain, startTime, seamContext.seamFadeInSec);
       } else {
         this.applyGainToNode(seamGainNode, 1, startTime);
       }
-      gainNode.connect(seamGainNode);
+      postEnvelopeNode.connect(seamGainNode);
+      postEnvelopeNode = seamGainNode;
     }
-    const postEnvelopeNode: AudioNode = seamGainNode ?? gainNode;
 
     const mixer = this.getOrCreateMixerChannel(mixerTrackId);
     const clipDestination = clipChannel
@@ -9940,6 +10030,7 @@ class AudioEngine {
         naturalEndAudioTime: startTime + effectiveDuration,
         effectivePlaybackRate: rate,
         clipGainNode: gainNode,
+        clipLevelGainNode,
         seamGainNode,
         clipTrimGainNode,
         originWrapId: seamContext?.originWrapId ?? null,
@@ -10041,6 +10132,7 @@ class AudioEngine {
         try { instance.seamGainNode.disconnect?.(); } catch (_) {}
       }
       try { instance.clipTrimGainNode?.disconnect?.(); } catch (_) {}
+      try { instance.clipLevelGainNode?.disconnect?.(); } catch (_) {}
       try { instance.clipGainNode.disconnect?.(); } catch (_) {}
       try { source.disconnect?.(); } catch (_) {}
     }
