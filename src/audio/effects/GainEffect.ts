@@ -19,6 +19,24 @@ export class GainEffect implements AudioEffect {
   }
 
   setParameter(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'set');
+  }
+
+  scheduleParameterRamp(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'ramp');
+  }
+
+  cancelScheduledParameter(name: string, time: number): void {
+    if (!Number.isFinite(time)) {
+      throw new Error('Effect parameter time must be finite.');
+    }
+    if (name !== 'gain') {
+      throw new Error(`Unknown Gain effect parameter: ${name}`);
+    }
+    this.output.gain.cancelScheduledValues(time);
+  }
+
+  private applyParameter(name: string, value: number, time: number, mode: 'set' | 'ramp'): void {
     assertFiniteEffectParameter(name, value);
     if (!Number.isFinite(time)) {
       throw new Error('Effect parameter time must be finite.');
@@ -32,7 +50,8 @@ export class GainEffect implements AudioEffect {
       throw new RangeError('Gain effect gain must be between 0 and 4.');
     }
 
-    this.output.gain.setValueAtTime(value, time);
+    if (mode === 'ramp') this.output.gain.linearRampToValueAtTime(value, time);
+    else this.output.gain.setValueAtTime(value, time);
   }
 
   dispose(): void {

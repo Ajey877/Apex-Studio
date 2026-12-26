@@ -1,5 +1,8 @@
+/** One automation curve point, shared by editing, live and offline playback. */
+export interface AutomationPointLike { x: number; y: number; tension?: number }
+
 /** Shared Playlist curve semantics for editing, live and offline playback. */
-export function interpolateCurve(points: { x: number; y: number; tension?: number }[], relX: number): number {
+export function interpolateCurve(points: AutomationPointLike[], relX: number): number {
     if (!Array.isArray(points) || points.length === 0) return 0.5;
     if (points.length === 1) return points[0].y;
 

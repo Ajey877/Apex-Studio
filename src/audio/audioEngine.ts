@@ -1,6 +1,12 @@
 import { mixerSoloAudibleIds } from './mixerSolo';
 import { LiveInputMonitor } from './liveInputMonitor';
 import { interpolateCurve } from './automation/curve';
+import { AutomationScheduler, type AutomationScheduleWindow } from './automation/AutomationScheduler';
+import {
+  buildFxTargetBinding,
+  buildTargetBindings,
+  isSchedulerBackedAutomationTarget,
+} from './automation/automationTargetBindings';
 import { beatsPerBar, stepsPerBar, stepsToBeats, beatsToSeconds, secondsToBeats, SIXTEENTH_STEPS_PER_BEAT, LEGACY_TIME_SIGNATURE, resolveProjectTimeSignature, type TimeSignature } from '../music/musicalTime';
 import { DEFAULT_SEVEN_EIGHT_GROUPING, isSevenEightGrouping, resolveMeterPulseLayout, resolveMetronomeClickLevel, type MeterPulseLayout, type SevenEightGrouping } from '../music/meterPulse';
 import { captureBarNumbers, planCountInCapturePosition, resolveCountInBars, type CountInBars } from '../music/countIn';
@@ -56,6 +62,7 @@ import {
   TransportState,
   type SongLoopWrapCancelledEvent,
   type SongLoopWrapEvent,
+  type TransportStepMetadata,
 } from './transport';
 import { findPatternForClip, isFullPatternPlaylistClip, resolvePlaylistClipChannels, resolveClipChannelContent, withPatternChannelContent } from '../state/patternContent';
 import {
@@ -151,6 +158,7 @@ import { isFxParamLiveUpdatableByName } from './fxLiveSync';
 import { createEffect, translateSlotParamToFxName } from './liveFxChainHardening';
 import type { AudioEffect } from './effects/AudioEffect';
 import {
+  formatFxSlotTargetId,
   fxTargetIdBelongsToTrack,
   resolveFxParameterUpdate,
   resolveFxSlot,
@@ -1732,6 +1740,10 @@ class AudioEngine {
         this.disposeFxSlotEffects(slotEffects.values());
       }
       this.__fxSlotEffectMaps = new Map();
+      // Phase 15: every bound AudioParam belongs to the context being closed, so
+      // the automation timeline is discarded with it.
+      this.automationScheduler.reset();
+      this.scheduledAutomationBindingKeys.clear();
       for (const [, mixerChannel] of this.mixerChannels) {
         this.disconnectMixerChannelNodes(mixerChannel);
       }
@@ -2425,7 +2437,9 @@ class AudioEngine {
 
     if (entry.pan !== clampedPan) {
       entry.pan = clampedPan;
-      this.applyPanToNode(entry.panner, clampedPan, effectiveTime);
+      if (!this.schedulerOwnsAutomationParams({ type: 'channel_pan', targetId: channel.id })) {
+        this.applyPanToNode(entry.panner, clampedPan, effectiveTime);
+      }
     }
 
     return entry.panner;
@@ -2461,7 +2475,9 @@ class AudioEngine {
     if (entry) {
       entry.pan = clampedPan;
     }
-    this.applyPanToNode(panner, clampedPan, now);
+    if (!this.schedulerOwnsAutomationParams({ type: 'channel_pan', targetId: channel.id })) {
+      this.applyPanToNode(panner, clampedPan, now);
+    }
   }
 
   public removeChannelPanner(channelId: string): void {
@@ -2549,13 +2565,24 @@ class AudioEngine {
     const now = this.ctx.currentTime;
     const immediateInit = !channel.initialized || (this.isOfflineRendering && now === 0);
     const targetVol = track.mute ? 0 : track.volume;
-    if (immediateInit) {
-      channel.output.gain.value = targetVol;
-      channel.output.gain.setValueAtTime?.(targetVol, now);
+    if (track.mute) {
+      this.cancelAndUnbindAutomationTarget({ type: 'mixer_vol', targetId: track.id }, now);
+      channel.output.gain.cancelScheduledValues?.(now);
+      if (immediateInit) {
+        channel.output.gain.value = 0;
+        channel.output.gain.setValueAtTime?.(0, now);
+      }
+      channel.output.gain.setTargetAtTime(0, now, 0.02);
+    } else if (!this.schedulerOwnsAutomationParams({ type: 'mixer_vol', targetId: track.id })) {
+      if (immediateInit) {
+        channel.output.gain.value = targetVol;
+        channel.output.gain.setValueAtTime?.(targetVol, now);
+      }
+      channel.output.gain.setTargetAtTime(targetVol, now, 0.02);
     }
-    channel.output.gain.setTargetAtTime(targetVol, now, 0.02);
 
-    if ('pan' in channel.panner && channel.panner.pan) {
+    if ('pan' in channel.panner && channel.panner.pan &&
+        !this.schedulerOwnsAutomationParams({ type: 'mixer_pan', targetId: track.id })) {
       if (immediateInit) {
         channel.panner.pan.value = track.pan;
         channel.panner.pan.setValueAtTime?.(track.pan, now);
@@ -3243,6 +3270,20 @@ class AudioEngine {
 
     // Store the map for this track in the native registry.
     if (slotEffectsMap.size > 0) this.__fxSlotEffectMaps.set(track.id, slotEffectsMap);
+    // Phase 15: the chain that is now rendering owns new AudioParams. Rebinding
+    // here points the automation scheduler at the replacement effects — `bind`
+    // drops the disposed chain's AudioParams, so no scheduled ramp can ever be
+    // written into an effect the user can no longer hear.
+    this.bindSampleAccurateAutomationTargets();
+    if (
+      this.isPlaying
+      && !this.isOfflineRendering
+      && this.activePlayMode === 'song'
+      && this.transport?.getState().playing
+      && this.activeMixerTracks.some(activeTrack => activeTrack === track)
+    ) {
+      this.rebaseAutomationAtPosition(this.transport.getState().positionSeconds);
+    }
   }
 
   /**
@@ -4400,8 +4441,12 @@ class AudioEngine {
     if (this.renderingPreMaster && (target.type === 'master_vol' ||
       (!target.type.startsWith('channel_') && String(target.targetId).split('/')[0] === '0'))) return;
 
+    // Phase 15: model writes below always run; the AudioParam write is skipped
+    // while the sample-accurate scheduler owns this lane's parameter.
+    const schedulerOwnsParams = this.schedulerOwnsAutomationParams(target);
+
     if (target.type === 'master_vol') {
-      if (this.masterGain) {
+      if (this.masterGain && !schedulerOwnsParams) {
         this.masterGain.gain.setTargetAtTime(masterOutputGainFromNormalized(value), now, 0.02);
       }
     } else if (target.type === 'channel_vol') {
@@ -4412,21 +4457,21 @@ class AudioEngine {
       }
       this.updateChannelVolumeForActiveAudio(String(target.targetId), targetVol, now);
     } else if (target.type === 'channel_pan') {
-      const ch = channels.find(c => c.id === target.targetId);
+      const ch = channels.find(c => String(c.id) === String(target.targetId));
       const targetPan = panFromNormalized(value);
       if (ch) {
         ch.pan = targetPan;
-        this.updateChannel(ch, now);
+        if (!schedulerOwnsParams) this.updateChannel(ch, now);
       } else {
         const panner = this.getChannelPanner(String(target.targetId));
         if (panner) {
           const entry = this.channelPanners?.get(String(target.targetId));
           if (entry) entry.pan = this.clampChannelPan(targetPan);
-          this.applyPanToNode(panner, targetPan, now);
+          if (!schedulerOwnsParams) this.applyPanToNode(panner, targetPan, now);
         }
       }
     } else if (target.type === 'channel_filter_cutoff') {
-      const ch = channels.find(c => c.id === target.targetId);
+      const ch = channels.find(c => String(c.id) === String(target.targetId));
       if (ch && ch.synthParams) {
         ch.synthParams.filterCutoff = filterCutoffFromNormalized(value);
       }
@@ -4436,7 +4481,7 @@ class AudioEngine {
         trk.volume = mixerVolumeFromNormalized(value);
       }
       const mixerChannel = this.mixerChannels.get(Number(target.targetId));
-      if (mixerChannel) {
+      if (mixerChannel && !schedulerOwnsParams) {
         const targetVol = (trk && trk.mute) ? 0 : mixerVolumeFromNormalized(value);
         mixerChannel.output.gain.setTargetAtTime(targetVol, now, 0.02);
       }
@@ -4447,11 +4492,11 @@ class AudioEngine {
         trk.pan = targetPan;
       }
       const mixerChannel = this.mixerChannels.get(Number(target.targetId));
-      if (mixerChannel && 'pan' in mixerChannel.panner && mixerChannel.panner.pan) {
+      if (mixerChannel && !schedulerOwnsParams && 'pan' in mixerChannel.panner && mixerChannel.panner.pan) {
         mixerChannel.panner.pan.setTargetAtTime(targetPan, now, 0.02);
       }
     } else if (target.type === 'channel_filter_res') {
-      const ch = channels.find(c => c.id === target.targetId);
+      const ch = channels.find(c => String(c.id) === String(target.targetId));
       if (ch && ch.synthParams) {
         // Map the automation's normalized 0-1 value onto the model's 0-20 resonance
         // range. New voices constructed at note-trigger read this value, so the
@@ -4459,7 +4504,7 @@ class AudioEngine {
         ch.synthParams.filterResonance = filterResonanceFromNormalized(value);
       }
     } else if (target.type === 'channel_pitch') {
-      const ch = channels.find(c => c.id === target.targetId);
+      const ch = channels.find(c => String(c.id) === String(target.targetId));
       if (ch) {
         // Map normalized 0-1 onto the FL Studio-style ±12 semitone offset so the
         // middle of the curve is no transposition. Every note trigger reads
@@ -4480,7 +4525,7 @@ class AudioEngine {
             // takes the same value through the engine's own slot-effect map
             // (Fix 5), so the user hears the change without a chain rebuild.
             slot.mix = fxMixFromNormalized(value);
-            this.applyLiveFxSlotParamToRunningChain(trackId, slotId, 'mix', slot.mix, now);
+            if (!schedulerOwnsParams) this.applyLiveFxSlotParamToRunningChain(trackId, slotId, 'mix', slot.mix, now);
           }
         }
       }
@@ -4504,7 +4549,7 @@ class AudioEngine {
         // by the WetDry wrapper. Writing it here keeps the offline rebuild and
         // the live AudioParam on one value.
         slot.mix = update.value;
-        this.applyLiveFxSlotParamToRunningChain(update.trackId, update.slotId, 'mix', update.value, now);
+        if (!schedulerOwnsParams) this.applyLiveFxSlotParamToRunningChain(update.trackId, update.slotId, 'mix', update.value, now);
         return;
       }
       // The contract id (`'time'`, `'threshold'`, …) is what `FxSlot.params`
@@ -4512,7 +4557,7 @@ class AudioEngine {
       // rename (delay `time` -> `delayTime`, EQ bands -> `frequency`/`gain`/`q`).
       // Resolving the AudioParam name here instead would fork that table.
       slot.params = { ...slot.params, [update.paramId]: update.value };
-      this.applyLiveFxSlotParamToRunningChain(update.trackId, update.slotId, update.paramId, update.value, now);
+      if (!schedulerOwnsParams) this.applyLiveFxSlotParamToRunningChain(update.trackId, update.slotId, update.paramId, update.value, now);
     } else if (target.type === 'mixer_send1' || target.type === 'mixer_send2') {
       const trackId = Number(target.targetId);
       const idx = target.type === 'mixer_send1' ? 0 : 1;
@@ -4522,7 +4567,7 @@ class AudioEngine {
       trk.auxSends[idx].amount = clamped;
       const ch = this.mixerChannels.get(trackId);
       const gain = ch?.auxSendGains?.get(trk.auxSends[idx].targetId);
-      if (gain) {
+      if (gain && !schedulerOwnsParams) {
         if (typeof gain.gain.setTargetAtTime === 'function') {
           gain.gain.setTargetAtTime(clamped, now, 0.02);
         } else {
@@ -5817,6 +5862,9 @@ class AudioEngine {
         activePatterns: this.activePatterns,
         currentStep: this.currentStep,
         currentBar: this.currentBar,
+        currentTransportAbsoluteStep: this.currentTransportAbsoluteStep,
+        currentTransportStepMeta: this.currentTransportStepMeta,
+        currentTransportUnswungAudioTime: this.currentTransportUnswungAudioTime,
         bpm: this.bpm,
         metronome: this.metronome,
         playlistLaneMutes: this.playlistLaneMutes,
@@ -5998,6 +6046,9 @@ class AudioEngine {
           // content the live scheduler uses.
           this.activePatterns = structuredClone(patterns ?? []);
           this.refreshInaudibleTakeClipIds();
+          this.currentTransportAbsoluteStep = undefined;
+          this.currentTransportStepMeta = undefined;
+          this.currentTransportUnswungAudioTime = undefined;
           this.playbackProjectChannels = structuredClone(channels);
           this.playbackProjectMixerTracks = [];
           this.activePlayMode = renderScope === 'pattern' ? 'pat' : 'song';
@@ -6119,6 +6170,15 @@ class AudioEngine {
         }
         onProgress?.(70, `Rendering offline audio (${totalDurationSeconds.toFixed(2)}s)...`);
         this.nativeOffline!.timeline(renderScope === 'song' ? this.activeClips.filter(c => !this.isPlaylistLaneMuted(c)) : [], this.secondsPerBarAt(safeBpm), masteringPrerollSeconds);
+        // Phase 15: the same curve semantics as live playback, written as one
+        // AudioParam timeline into the offline context. Scheduling happens after
+        // the graph (and therefore every FX chain) exists and before
+        // `startRendering()`, so the render hears exactly what a live take would.
+        // Pattern-scope renders are strictly isolated from Song-mode playlist
+        // automation clips, matching live Pattern Mode.
+        if (renderScope === 'song') {
+          this.scheduleOfflineAutomationTimeline(totalSteps, secondsPerStep, masteringPrerollSeconds);
+        }
         if (streamPass) {
           // Phase 10G: the same steps, in the same order and with the same
           // times as the loop above, but each one is scheduled only when the
@@ -6236,6 +6296,11 @@ class AudioEngine {
         this.grossBeatNode = previous.grossBeatNode;
         this.mixerChannels = previous.mixerChannels;
         this.channelPanners = previous.channelPanners;
+        // Phase 15: the render's AudioParams belong to the offline context. The
+        // live bindings are rebuilt against the restored graph on the next take,
+        // so the finished render's timeline must not be written into again.
+        this.automationScheduler.reset();
+        this.scheduledAutomationBindingKeys.clear();
         this.mixerRoutingAdapter = previous.mixerRoutingAdapter;
         this.mixerRoutingChannelMap = previous.mixerRoutingChannelMap;
         this.impulseResponses = previous.impulseResponses;
@@ -6268,6 +6333,9 @@ class AudioEngine {
         this.activeChannelFreezes = previous.activeChannelFreezes;
         this.currentStep = previous.currentStep;
         this.currentBar = previous.currentBar;
+        this.currentTransportAbsoluteStep = previous.currentTransportAbsoluteStep;
+        this.currentTransportStepMeta = previous.currentTransportStepMeta;
+        this.currentTransportUnswungAudioTime = previous.currentTransportUnswungAudioTime;
         this.bpm = previous.bpm;
         this.metronome = previous.metronome;
         this.playlistLaneMutes = previous.playlistLaneMutes;
@@ -7109,6 +7177,16 @@ class AudioEngine {
   private activeChannels: Channel[] = [];
   private activeClips: PlaylistClip[] = [];
   private activeMixerTracks: MixerTrack[] = [];
+  /**
+   * Phase 15 — sample-accurate automation. Owns the AudioParam event timeline for
+   * every scheduler-backed automation target of the current take (see
+   * `automation/AutomationScheduler.ts` for the full architecture). A new take, a
+   * project replacement or a full graph teardown resets it, so no event from a
+   * previous timeline can survive into the next one.
+   */
+  private automationScheduler = new AutomationScheduler();
+  /** Automation target keys already bound for the current graph + clip set. */
+  private scheduledAutomationBindingKeys = new Set<string>();
   /** Last project-owned values supplied to the active playback take. */
   private playbackProjectChannels: Channel[] = [];
   private playbackProjectMixerTracks: MixerTrack[] = [];
@@ -7135,6 +7213,17 @@ class AudioEngine {
     if (previousBpm !== this.bpm) this.refreshChannelFreezesIfPlaying();
     if (this.isPlaying && !this.isOfflineRendering && previousBpm !== this.bpm) {
       this.midiOutputScheduler.handleTempoChange(previousBpm, this.bpm);
+      // Phase 15: automation events were queued against the old step duration.
+      // Cancel them and re-anchor on the current transport boundary so a live
+      // tempo change re-times the remaining curve instead of leaving ramps at
+      // wall-clock instants the new tempo no longer maps to.
+      if (this.transport) {
+        this.reconcileAutomationAtTransportBoundary();
+      } else {
+        const positionSeconds = 0;
+        this.cancelScheduledAutomation();
+        if (positionSeconds > 0) this.rebaseSampleAccurateAutomation(positionSeconds);
+      }
     }
     // Phase 1K: a tempo change re-times the remaining count-in clicks in
     // place — the musical capture position is unchanged, only its wall-clock
@@ -7215,7 +7304,15 @@ class AudioEngine {
   }
 
   private syncTransportSongLoop(): void {
-    this.transport?.setSongLoop?.(this.resolveSongLoopStepRange());
+    const previousRange = this.transport?.getSongLoop?.() ?? null;
+    const nextRange = this.resolveSongLoopStepRange();
+    this.transport?.setSongLoop?.(nextRange);
+    const rangeChanged =
+      previousRange?.startStep !== nextRange?.startStep ||
+      previousRange?.endStep !== nextRange?.endStep;
+    if (this.isPlaying && !this.isOfflineRendering && this.activePlayMode === 'song' && rangeChanged) {
+      this.reconcileAutomationAtTransportBoundary();
+    }
   }
 
   /**
@@ -7841,13 +7938,16 @@ class AudioEngine {
    * clip remains authoritative and will be evaluated on the next scheduler
    * callback.
    */
-  private resetAutomationTargetsForClipChanges(previousClips: PlaylistClip[], nextClips: PlaylistClip[]): void {
+  private resetAutomationTargetsForClipChanges(previousClips: PlaylistClip[], nextClips: PlaylistClip[]): boolean {
+    const now = this.ctx?.currentTime ?? 0;
     const nextActiveTargets = new Set(
       nextClips
         .filter(clip => this.isAutomationClipActiveAtCurrentPosition(clip))
         .map(clip => this.getAutomationTargetKey(clip))
         .filter((key): key is string => Boolean(key))
     );
+    const previousById = new Map(previousClips.map(clip => [clip.id, clip]));
+    let activeAutomationChanged = false;
 
     for (const previousClip of previousClips) {
       const previousTargetKey = this.getAutomationTargetKey(previousClip);
@@ -7860,13 +7960,32 @@ class AudioEngine {
         previousClip.lengthBars !== nextVersion.lengthBars ||
         !playbackValuesEqual(previousClip.automationTarget, nextVersion.automationTarget);
       if (structuralChange && !nextActiveTargets.has(previousTargetKey)) {
+        this.cancelAndUnbindAutomationTarget(previousClip.automationTarget!, now);
         this.resetActiveAutomationTarget(previousClip.automationTarget!);
+      } else if (structuralChange || !playbackValuesEqual(previousClip.automationPoints, nextVersion?.automationPoints)) {
+        if (nextActiveTargets.has(previousTargetKey)) {
+          activeAutomationChanged = true;
+        }
       }
     }
+
+    if (!activeAutomationChanged) {
+      for (const nextClip of nextClips) {
+        const targetKey = this.getAutomationTargetKey(nextClip);
+        if (!targetKey || !nextActiveTargets.has(targetKey)) continue;
+        const previousVersion = previousById.get(nextClip.id);
+        if (!previousVersion || !playbackValuesEqual(previousVersion, nextClip)) {
+          activeAutomationChanged = true;
+          break;
+        }
+      }
+    }
+    return activeAutomationChanged;
   }
 
   private resetAutomationTargetsForLaneMuteChange(newlyMutedLanes: ReadonlySet<number>): void {
     if (newlyMutedLanes.size === 0) return;
+    const now = this.ctx?.currentTime ?? 0;
     const remainingActiveTargets = new Set(
       this.activeClips
         .filter(clip => this.isAutomationClipActiveAtCurrentPosition(clip))
@@ -7879,6 +7998,7 @@ class AudioEngine {
       if (!Number.isFinite(clip.trackIndex) || !newlyMutedLanes.has(Math.floor(clip.trackIndex))) continue;
       const targetKey = this.getAutomationTargetKey(clip);
       if (targetKey && !remainingActiveTargets.has(targetKey)) {
+        this.cancelAndUnbindAutomationTarget(clip.automationTarget, now);
         this.resetActiveAutomationTarget(clip.automationTarget);
       }
     }
@@ -8105,13 +8225,17 @@ class AudioEngine {
     if (update.clips) {
       // The scheduler never mutates clips; replacing this clone makes move,
       // resize, split and delete edits visible to the next scheduled step.
-      this.resetAutomationTargetsForClipChanges(this.activeClips, update.clips);
+      const activeAutomationChanged = this.resetAutomationTargetsForClipChanges(this.activeClips, update.clips);
       this.activeClips = structuredClone(update.clips);
       this.refreshInaudibleTakeClipIds();
       if (this.activePlayMode === 'song') {
         // A clip edit moves the arrangement's real end; the running take must
         // stop at the new end instead of a stale one.
         this.transport?.setSongEndSteps(this.resolveSongEndSteps());
+        if (activeAutomationChanged) {
+          const positionSeconds = this.transport?.getState().positionSeconds ?? 0;
+          this.rebaseAutomationAtPosition(positionSeconds);
+        }
       }
     }
 
@@ -8130,6 +8254,7 @@ class AudioEngine {
       }
       const previousProjectById = new Map(this.playbackProjectMixerTracks.map(track => [track.id, track]));
       const activeById = new Map(this.activeMixerTracks.map(track => [track.id, track]));
+      let needsAutomationReconcile = false;
       const nextTracks = update.mixerTracks.map(track => {
         const previousProject = previousProjectById.get(track.id);
         const active = activeById.get(track.id);
@@ -8139,6 +8264,9 @@ class AudioEngine {
           : mergePlaybackProjectEdits(active, previousProject, track) as MixerTrack;
 
         if (projectChanged) {
+          if (previousProject?.mute && !track.mute) {
+            needsAutomationReconcile = true;
+          }
           // Phase 10B + Phase 80: when an in-flight track edit only touched
           // slot.mix and/or in-contract slot.params on already-built FX
           // slots, route the new values directly to the live AudioParams
@@ -8153,9 +8281,21 @@ class AudioEngine {
             for (const change of diff.mixChanges) {
               const slot = nextTrack.fxSlots.find(s => s.id === change.slotId);
               if (slot) slot.mix = change.mix;
+              if (
+                this.schedulerOwnsAutomationParams({ type: 'fx_mix', targetId: nextTrack.id, paramName: change.slotId }) ||
+                this.schedulerOwnsAutomationParams({
+                  type: 'fx_param',
+                  targetId: formatFxSlotTargetId(nextTrack.id, change.slotId),
+                  paramName: 'mix',
+                }) ||
+                this.schedulerOwnsAutomationParams({ type: 'fx_param', targetId: change.slotId, paramName: 'mix' })
+              ) {
+                continue;
+              }
               const updated = this.applyLiveFxSlotParamToRunningChain(nextTrack.id, change.slotId, 'mix', change.mix, now);
               if (!updated && !this.isOfflineRendering) {
                 this.updateMixerTrack(nextTrack);
+                needsAutomationReconcile = true;
                 break;
               }
             }
@@ -8163,6 +8303,20 @@ class AudioEngine {
               const slot = nextTrack.fxSlots.find(s => s.id === change.slotId);
               if (slot) {
                 slot.params = { ...slot.params, [change.paramName]: change.value };
+              }
+              if (
+                this.schedulerOwnsAutomationParams({
+                  type: 'fx_param',
+                  targetId: formatFxSlotTargetId(nextTrack.id, change.slotId),
+                  paramName: change.paramName,
+                }) ||
+                this.schedulerOwnsAutomationParams({
+                  type: 'fx_param',
+                  targetId: change.slotId,
+                  paramName: change.paramName,
+                })
+              ) {
+                continue;
               }
               const updated = this.applyLiveFxSlotParamToRunningChain(nextTrack.id, change.slotId, change.paramName, change.value, now);
               if (!updated && !this.isOfflineRendering) {
@@ -8176,6 +8330,7 @@ class AudioEngine {
             }
           } else {
             this.updateMixerTrack(nextTrack);
+            needsAutomationReconcile = true;
           }
         }
         return nextTrack;
@@ -8188,6 +8343,9 @@ class AudioEngine {
       this.playbackProjectMixerTracks = structuredClone(update.mixerTracks);
       void this.nativeMixerEffects.reconcileTracks(nextTracks);
       this.syncMixerRouting(nextTracks);
+      if (needsAutomationReconcile && this.activePlayMode === 'song' && !this.isOfflineRendering) {
+        this.rebaseAutomationAtPosition(this.transport?.getState().positionSeconds ?? 0);
+      }
     }
 
     if (update.playlistTracks) {
@@ -8410,13 +8568,15 @@ class AudioEngine {
       this.transport.stop(false);
     }
     this.transport.setCallbacks({
-      onStep: (step, bar, audioTime, absoluteStep) => {
+      onStep: (step, bar, audioTime, absoluteStep, stepMeta) => {
         if (this.offlineRenderLeaseHeld || !this.isPlaying || this.playbackGeneration !== currentGeneration) return;
 
         this.flushPendingClipRetirements(this.ctx?.currentTime ?? 0);
         this.currentStep = step;
         this.currentBar = bar;
         this.currentTransportAbsoluteStep = absoluteStep;
+        this.currentTransportStepMeta = stepMeta;
+        this.currentTransportUnswungAudioTime = audioTime;
 
         const secondsPerBeat = beatsToSeconds(1, this.bpm);
         const secondsPerStep = secondsPerBeat / SIXTEENTH_STEPS_PER_BEAT;
@@ -8424,8 +8584,13 @@ class AudioEngine {
           ? swingOffsetSecondsForStep(this.swing, secondsPerStep)
           : 0;
 
-        this.triggerCurrentStep(audioTime + swingOffsetSeconds);
-        this.currentTransportAbsoluteStep = undefined;
+        try {
+          this.triggerCurrentStep(audioTime + swingOffsetSeconds);
+        } finally {
+          this.currentTransportAbsoluteStep = undefined;
+          this.currentTransportStepMeta = undefined;
+          this.currentTransportUnswungAudioTime = undefined;
+        }
 
         if (this.stepCallback) {
           this.stepCallback(step, bar);
@@ -8454,19 +8619,36 @@ class AudioEngine {
       },
     });
 
+    // Clear any leftover automation events from an earlier stopped/paused take
+    // BEFORE transport.start() synchronously commits step 0's timeline, so a
+    // fresh start never wipes its own step-0 ramps.
+    this.currentTransportAbsoluteStep = undefined;
+    this.currentTransportStepMeta = undefined;
+    this.currentTransportUnswungAudioTime = undefined;
+    this.cancelScheduledAutomation();
+
+    const preStartPositionSeconds = this.transport.getState().positionSeconds;
+    const stepDurationSeconds = beatsToSeconds(stepsToBeats(1), this.bpm);
+    const effectiveResumePositionSeconds =
+      songLoopRange !== null && preStartPositionSeconds >= songLoopRange.endStep * stepDurationSeconds - 1e-9
+        ? songLoopRange.startStep * stepDurationSeconds
+        : preStartPositionSeconds;
+    if (effectiveResumePositionSeconds > 0) {
+      // Pin the exact mid-arrangement automation value at now before
+      // transport.start() schedules the resumed steps ahead.
+      this.rebaseAutomationAtPosition(effectiveResumePositionSeconds);
+    }
+
     this.transport.start();
     this.emitAudioEngineState();
 
     // Resuming a take at a mid-arrangement position must restore the audio the
     // previous take silenced: playlist clips spanning the position restart
-    // from their correct offset and automation is re-based instead of
-    // latching the pre-pause value. A fresh start at position 0 leaves the
-    // scheduler's first-bar triggers untouched.
+    // from their correct offset.
     const resumedPositionSeconds = this.transport.getState().positionSeconds;
     if (resumedPositionSeconds > 0) {
       this.syncEnginePositionFromTransport();
       this.retriggerAudioClipsAtPosition(resumedPositionSeconds);
-      this.rebaseAutomationAtPosition(resumedPositionSeconds);
     }
   }
 
@@ -8480,11 +8662,19 @@ class AudioEngine {
   this.playbackGeneration++;
   this.stopMasterMeasurementPump();
   this.resetMasterMeasurement();
+  this.currentTransportAbsoluteStep = undefined;
+  this.currentTransportStepMeta = undefined;
+  this.currentTransportUnswungAudioTime = undefined;
 
   if (this.timerId) {
     clearTimeout(this.timerId);
     this.timerId = null;
   }
+
+  // Phase 15: drop every automation event queued for the take about to end and
+  // hold the value in effect now. Without this a ramp scheduled for a step that
+  // will never be reached would still fire after Stop.
+  this.cancelScheduledAutomation();
 
   if (this.transport) {
     this.transport.stop();
@@ -8513,6 +8703,13 @@ class AudioEngine {
     this.cancelPunchRecording();
     if (!this.isPlaying || !this.transport) return;
     this.playbackGeneration++;
+    this.currentTransportAbsoluteStep = undefined;
+    this.currentTransportStepMeta = undefined;
+    this.currentTransportUnswungAudioTime = undefined;
+    // Phase 15: a pause keeps the musical position, so the queued automation is
+    // cancelled and the value in effect at the pause instant is held. Play then
+    // rebases from that exact position instead of jumping to a step boundary.
+    this.cancelScheduledAutomation();
     this.stopActivePlaybackAudio(false, 'pause');
     this.transport.pause();
     this.isPlaying = false;
@@ -8539,6 +8736,9 @@ class AudioEngine {
     this.cancelPunchRecording();
     const transport = this.transport;
     if (!transport || !this.ctx) return;
+    this.currentTransportAbsoluteStep = undefined;
+    this.currentTransportStepMeta = undefined;
+    this.currentTransportUnswungAudioTime = undefined;
     const boundedPosition = this.boundSeekPosition(positionSeconds);
     // A seek starts a new measurement session, including async native seeks.
     this.resetMasterMeasurement();
@@ -8548,7 +8748,11 @@ class AudioEngine {
       // newly opened helper against the ordinary 5 ms seek deadline, or retain
       // queued PCM/parameter events from the old timeline position.
       this.stopActivePlaybackAudio(false, 'seek');
-      this.isPlaying = false; transport.stop(false); transport.seek(boundedPosition);
+      this.isPlaying = false; transport.stop(false);
+      // Phase 15: the native re-prepare restarts the take, so the old automation
+      // timeline must not survive into it.
+      this.cancelScheduledAutomation();
+      transport.seek(boundedPosition);
       this.syncEnginePositionFromTransport();
       void this.play(this.playbackProjectChannels, this.activeClips, this.activePlayMode, this.activePatternId,
         this.playbackProjectMixerTracks, this.activePatternLengthSteps, this.playbackPlaylistTracks, this.activePatterns);
@@ -8560,12 +8764,17 @@ class AudioEngine {
     } else if (!this.isOfflineRendering) {
       this.midiOutputScheduler.cleanupAll('seek', this.activeChannels);
     }
+    // Phase 15: cancel the events queued for the old position before the
+    // transport moves, so nothing from the pre-seek timeline can fire.
+    this.cancelScheduledAutomation();
     transport.seek(boundedPosition);
     this.syncEnginePositionFromTransport();
 
     if (this.isPlaying) {
       const effectiveSeekPosition = transport.getState().timelineSeconds;
       this.retriggerAudioClipsAtPosition(effectiveSeekPosition);
+      // Rebases both the step-evaluated model targets and the sample-accurate
+      // AudioParam timeline at the exact musical position.
       this.rebaseAutomationAtPosition(effectiveSeekPosition);
     }
     const state = transport.getState();
@@ -8724,17 +8933,236 @@ class AudioEngine {
     }
   }
 
+  // ---------------------------------------------------------------------
+  // Phase 15 — sample-accurate automation scheduling
+  // ---------------------------------------------------------------------
+
   /**
-   * Writes the automation values at `positionSeconds` into the isolated take
-   * so a seek does not leave the pre-seek value latched until the next
-   * scheduled step re-evaluates the active clips.
+   * True when this automation target's value is written into a long-lived
+   * AudioParam and can therefore be scheduled ahead of the playhead.
+   *
+   * The retained non-AudioParam targets (`channel_vol`, `channel_pitch`,
+   * `channel_filter_cutoff`, `channel_filter_res`, `vst3_param`) keep the per-step
+   * evaluation they had before this phase; `automationTargetBindings.ts`
+   * documents why each one cannot be scheduled.
    */
-  private rebaseAutomationAtPosition(positionSeconds: number): void {
-    const ctx = this.ctx;
-    if (!ctx) return;
-    const secondsPerBar = this.secondsPerBarAt(this.bpm);
-    const barPosition = positionSeconds / secondsPerBar;
-    const now = ctx.currentTime;
+  public isSampleAccurateAutomationTarget(target: { type: string } | undefined): boolean {
+    return !!target && isSchedulerBackedAutomationTarget(target.type);
+  }
+
+  /** Returns true when a mixer track is explicitly muted and owns no active volume ramps. */
+  private isTrackMutedForAutomation(trackId: number): boolean {
+    if (!Number.isFinite(trackId)) return false;
+    return Boolean(this.activeMixerTracks.find(track => track.id === trackId)?.mute);
+  }
+
+  /**
+   * Cancels future scheduled events and removes the scheduler binding for a
+   * single automation target (e.g. muted track, deleted/muted clip, muted lane)
+   * before its baseline AudioParam value is restored.
+   */
+  private cancelAndUnbindAutomationTarget(
+    target: { type: string; targetId: string | number; paramName?: string },
+    time?: number,
+  ): void {
+    if (!isSchedulerBackedAutomationTarget(target.type)) return;
+    const now = this.ctx?.currentTime ?? 0;
+    const at = typeof time === 'number' && Number.isFinite(time) ? time : now;
+    this.automationScheduler.cancelTarget(target, at, now);
+    this.automationScheduler.unbind(target);
+    const key = `${target.type}:${String(target.targetId)}:${target.paramName ?? ''}`;
+    this.scheduledAutomationBindingKeys.delete(key);
+  }
+
+  /** The clips the automation scheduler needs: active, unmuted, scheduler-backed. */
+  private collectScheduledAutomationWindows(): AutomationScheduleWindow[] {
+    if (this.activePlayMode !== 'song') return [];
+    const stepsBar = this.currentStepsPerBar;
+    if (!Number.isFinite(stepsBar) || stepsBar <= 0) return [];
+    const windows: AutomationScheduleWindow[] = [];
+    for (const clip of this.activeClips) {
+      if (clip.type !== 'automation' || clip.mute || this.isPlaylistLaneMuted(clip)) continue;
+      const target = clip.automationTarget;
+      if (!target || !isSchedulerBackedAutomationTarget(target.type)) continue;
+      if (target.type === 'mixer_vol' && this.isTrackMutedForAutomation(Number(target.targetId))) continue;
+      if (!clip.automationPoints || clip.automationPoints.length < 2) continue;
+      if (!Number.isFinite(clip.startBar) || !Number.isFinite(clip.lengthBars) || clip.lengthBars <= 0) continue;
+      windows.push({
+        clipId: clip.id,
+        target: { type: target.type, targetId: target.targetId, paramName: target.paramName },
+        points: clip.automationPoints,
+        clipStartStep: clip.startBar * stepsBar,
+        clipLengthSteps: clip.lengthBars * stepsBar,
+      });
+    }
+    return windows;
+  }
+
+  /** The live FX effect currently rendering a slot, if any. */
+  private resolveLiveFxSlotEffect(trackId: number, slotId: string): AudioEffect | undefined {
+    return this.__fxSlotEffectMaps.get(trackId)?.get(slotId);
+  }
+
+  /**
+   * (Re)binds every scheduler-backed automation target of the current take to the
+   * AudioParams that are in the graph right now.
+   *
+   * Called when a take starts and whenever the graph is rebuilt (an FX chain
+   * rebuild, a mixer channel replacement, a project replacement). A target with no
+   * live AudioParam is left unbound, never bound to a stale one: after
+   * `rebuildTrackFxChain` disposes the old effects and installs new ones, the next
+   * `bind` call points the scheduler at the new AudioParams and forgets the old
+   * (`bind` replaces the entry's param).
+   */
+  private bindSampleAccurateAutomationTargets(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime ?? 0;
+    if (this.activePlayMode !== 'song') {
+      const emptyKeys = new Set<string>();
+      this.automationScheduler.retainTargets(emptyKeys, now, now);
+      this.scheduledAutomationBindingKeys = emptyKeys;
+      return;
+    }
+    const bindingKeys = new Set<string>();
+    for (const clip of this.activeClips) {
+      if (clip.type !== 'automation' || clip.mute || this.isPlaylistLaneMuted(clip)) continue;
+      const target = clip.automationTarget;
+      if (!target || !isSchedulerBackedAutomationTarget(target.type)) continue;
+      if (target.type === 'mixer_vol' && this.isTrackMutedForAutomation(Number(target.targetId))) continue;
+      const schedulerTarget = { type: target.type, targetId: target.targetId, paramName: target.paramName };
+      const key = `${schedulerTarget.type}:${String(schedulerTarget.targetId)}:${schedulerTarget.paramName ?? ''}`;
+      if (bindingKeys.has(key)) continue;
+      bindingKeys.add(key);
+
+      let bindings;
+      if (target.type === 'fx_mix' || target.type === 'fx_param') {
+        bindings = buildFxTargetBinding(
+          schedulerTarget,
+          this.activeMixerTracks,
+          (trackId, slotId) => this.resolveLiveFxSlotEffect(trackId, slotId),
+        );
+      } else {
+        const trackId = Number(target.targetId);
+        const mixerChannel = Number.isFinite(trackId) ? this.mixerChannels.get(trackId) : undefined;
+        const sendIndex = target.type === 'mixer_send1' ? 0 : target.type === 'mixer_send2' ? 1 : -1;
+        const sendTargetId = sendIndex >= 0
+          ? this.activeMixerTracks.find(track => track.id === trackId)?.auxSends?.[sendIndex]?.targetId
+          : undefined;
+        let channelPanner: (StereoPannerNode | GainNode) | undefined;
+        if (target.type === 'channel_pan') {
+          const targetChannel = this.activeChannels.find(channel => String(channel.id) === String(target.targetId));
+          channelPanner =
+            this.getChannelPanner(String(target.targetId))
+            ?? (targetChannel ? (this.getOrCreateChannelPanner(targetChannel, now) ?? undefined) : undefined);
+        }
+        bindings = buildTargetBindings(schedulerTarget, {
+          masterGain: this.masterGain,
+          mixerOutput: mixerChannel?.output,
+          mixerPanner: mixerChannel?.panner,
+          auxSendGain: sendTargetId === undefined ? undefined : mixerChannel?.auxSendGains?.get(sendTargetId),
+          channelPanner,
+        });
+      }
+      this.automationScheduler.bind(schedulerTarget, bindings);
+    }
+    // A lane that was deleted, muted or retargeted since the last step must stop
+    // owning an AudioParam — otherwise a later window could still write into a
+    // parameter that is no longer part of this take.
+    this.automationScheduler.retainTargets(bindingKeys, now, now);
+    this.scheduledAutomationBindingKeys = bindingKeys;
+  }
+
+  /**
+   * Schedules the automation that applies to the step window starting at
+   * `anchorStep`, anchored to the audio time the transport resolved for it.
+   *
+   * This is the live/offline-shared entry point: the live `onStep` callback and the
+   * offline step loop both call `triggerCurrentStep`, which calls this with the
+   * exact `audioTime` of the step. Because the anchor is that resolved audio time,
+   * `START_LEAD_SECONDS`, the look-ahead window and `clockOrigin` never enter the
+   * automation math — they only decide how far ahead the browser is told.
+   */
+  private scheduleSampleAccurateAutomationForStep(
+    anchorAudioTime: number,
+    anchorStep: number,
+    windowSteps: number,
+    stepDurationSecondsOverride?: number,
+    maxEndStep?: number,
+  ): void {
+    if (!this.ctx || this.activePlayMode !== 'song') return;
+    const secondsPerStep = stepDurationSecondsOverride ?? beatsToSeconds(stepsToBeats(1), this.bpm);
+    if (!Number.isFinite(secondsPerStep) || secondsPerStep <= 0) return;
+    this.bindSampleAccurateAutomationTargets();
+    const clips = this.collectScheduledAutomationWindows();
+    if (clips.length === 0) return;
+    this.automationScheduler.scheduleWindow({
+      anchorAudioTime,
+      anchorStep,
+      secondsPerStep,
+      windowSteps,
+      clips,
+      maxEndStep,
+    });
+  }
+
+  /**
+   * Writes the whole offline automation timeline before `startRendering()`.
+   *
+   * Live and offline share `AutomationScheduler.scheduleWindow`, so an export
+   * reproduces the same curve, the same sub-step anchors and the same easing as
+   * the take the user monitored — only the scheduling window differs (one step at
+   * a time while playing, the whole arrangement up front while rendering).
+   *
+   * The offline context starts at time 0 and the render's first sample is
+   * `masteringPrerollSeconds` before the song's step 0, so the anchor is the
+   * preroll time and step 0.
+   */
+  private scheduleOfflineAutomationTimeline(
+    totalSteps: number,
+    secondsPerStep: number,
+    prerollSeconds: number,
+  ): void {
+    if (!this.ctx || this.activePlayMode !== 'song') return;
+    if (!Number.isFinite(secondsPerStep) || secondsPerStep <= 0) return;
+    if (!Number.isFinite(totalSteps) || totalSteps <= 0) return;
+    // A render starts from a clean timeline: bindings from the previous render or
+    // from live playback must not leak into this context.
+    this.automationScheduler.reset();
+    this.bindSampleAccurateAutomationTargets();
+    const clips = this.collectScheduledAutomationWindows();
+    if (clips.length === 0) return;
+    this.automationScheduler.scheduleOfflineTimeline(
+      Math.max(0, Number.isFinite(prerollSeconds) ? prerollSeconds : 0),
+      0,
+      secondsPerStep,
+      totalSteps,
+      clips,
+    );
+  }
+
+  /**
+   * Re-anchors and reschedules all active Song-mode automation cleanly from the
+   * transport's authoritative boundary (`boundaryTime >= currentTime`) after a
+   * live tempo change, time-signature change, loop range edit, seek, or live
+   * clip/FX/mute edit.
+   */
+  private reconcileAutomationAtTransportBoundary(): void {
+    if (
+      !this.ctx
+      || !this.transport
+      || typeof this.transport.getAutomationScheduleAnchor !== 'function'
+      || this.isOfflineRendering
+      || this.activePlayMode !== 'song'
+    ) {
+      return;
+    }
+    const anchor = this.transport.getAutomationScheduleAnchor();
+    if (!anchor.playing) return;
+    const now = this.ctx.currentTime ?? 0;
+    const stepsBar = this.currentStepsPerBar;
+    const barPosition = stepsBar > 0 ? anchor.timelineStep / stepsBar : 0;
+
+    this.bindSampleAccurateAutomationTargets();
     for (const clip of this.activeClips) {
       if (clip.type !== 'automation' || clip.mute || this.isPlaylistLaneMuted(clip) || !clip.automationTarget) continue;
       if (!clip.automationPoints || clip.automationPoints.length < 2) continue;
@@ -8742,7 +9170,105 @@ class AudioEngine {
       if (barPosition < clip.startBar || barPosition > clip.startBar + clip.lengthBars) continue;
       const relX = (barPosition - clip.startBar) / clip.lengthBars;
       const value = this.interpolateAutomationCurve(clip.automationPoints, relX);
+      this.applyAutomationValue(clip.automationTarget, value, this.activeChannels, this.activeMixerTracks, anchor.boundaryTime);
+    }
+
+    const clips = this.collectScheduledAutomationWindows();
+    this.automationScheduler.rebase(anchor.boundaryTime, clips, anchor.timelineStep, now);
+    this.scheduleSampleAccurateAutomationForStep(
+      anchor.boundaryTime,
+      anchor.timelineStep,
+      anchor.windowSteps,
+      anchor.stepDurationSeconds,
+      anchor.songLoop?.endStep,
+    );
+  }
+
+  /**
+   * True when the sample-accurate scheduler owns this target's AudioParam writes.
+   *
+   * `applyAutomationValue` is still called for these targets on every step because
+   * it also maintains the *model* state the rest of the engine reads (`Channel.pan`
+   * / `Channel.volume`, `MixerTrack.volume` / `.pan`, `FxSlot.mix` and
+   * `.params`). What it must not do any more is write the AudioParam itself — the
+   * scheduled timeline owns that, and a competing `setTargetAtTime` from the step
+   * path is exactly the step-quantized smoothing Phase 15 removes.
+   */
+  private schedulerOwnsAutomationParams(target: { type: string; targetId: string | number; paramName?: string }): boolean {
+    if (!isSchedulerBackedAutomationTarget(target.type)) return false;
+    return this.automationScheduler.hasBinding({
+      type: target.type,
+      targetId: target.targetId,
+      paramName: target.paramName,
+    });
+  }
+
+  /**
+   * Cancels every scheduled automation event at or after `time` and holds the
+   * value in effect there.
+   *
+   * Used by stop, pause, seek and tempo changes so a ramp queued against the old
+   * timeline can never fire. The hold keeps the parameter from snapping back to the
+   * ramp's origin.
+   */
+  private cancelScheduledAutomation(time?: number): void {
+    const now = this.ctx?.currentTime ?? 0;
+    const at = typeof time === 'number' && Number.isFinite(time) ? time : now;
+    this.automationScheduler.cancel(at, now);
+    this.scheduledAutomationBindingKeys.clear();
+  }
+
+  /**
+   * Re-anchors automation to a new musical position: cancels the old timeline,
+   * writes the exact curve value at `positionSeconds`, and lets the next step
+   * window schedule forward from there.
+   *
+   * A seek into the middle of a ramp therefore lands on the ramp's value for that
+   * sample instead of the clip's start anchor or a stale pre-seek value.
+   */
+  private rebaseSampleAccurateAutomation(positionSeconds: number, atTime?: number): void {
+    const ctx = this.ctx;
+    if (!ctx || this.activePlayMode !== 'song') return;
+    const secondsPerBar = this.secondsPerBarAt(this.bpm);
+    const stepsBar = this.currentStepsPerBar;
+    if (!Number.isFinite(secondsPerBar) || secondsPerBar <= 0 || !Number.isFinite(stepsBar) || stepsBar <= 0) return;
+    const positionStep = (positionSeconds / secondsPerBar) * stepsBar;
+    const now = ctx.currentTime;
+    const cancelTime = typeof atTime === 'number' && Number.isFinite(atTime) ? atTime : now;
+    this.bindSampleAccurateAutomationTargets();
+    this.automationScheduler.rebase(cancelTime, this.collectScheduledAutomationWindows(), positionStep, now);
+  }
+
+  /**
+   * Writes the automation values at `positionSeconds` into the isolated take
+   * so a seek does not leave the pre-seek value latched until the next
+   * scheduled step re-evaluates the active clips.
+   */
+  private rebaseAutomationAtPosition(positionSeconds: number): void {
+    const ctx = this.ctx;
+    if (!ctx || this.activePlayMode !== 'song') return;
+    const secondsPerBar = this.secondsPerBarAt(this.bpm);
+    const barPosition = positionSeconds / secondsPerBar;
+    const now = ctx.currentTime;
+    this.bindSampleAccurateAutomationTargets();
+    for (const clip of this.activeClips) {
+      if (clip.type !== 'automation' || clip.mute || this.isPlaylistLaneMuted(clip) || !clip.automationTarget) continue;
+      if (!clip.automationPoints || clip.automationPoints.length < 2) continue;
+      if (!Number.isFinite(clip.startBar) || !Number.isFinite(clip.lengthBars) || clip.lengthBars <= 0) continue;
+      if (barPosition < clip.startBar || barPosition > clip.startBar + clip.lengthBars) continue;
+      // Every target is evaluated at the new position so the take's model state
+      // follows the playhead. `applyAutomationValue` defers the AudioParam write to
+      // the scheduler whenever the lane is bound, so a scheduler-backed lane is not
+      // written here twice (see `schedulerOwnsAutomationParams`).
+      const relX = (barPosition - clip.startBar) / clip.lengthBars;
+      const value = this.interpolateAutomationCurve(clip.automationPoints, relX);
       this.applyAutomationValue(clip.automationTarget, value, this.activeChannels, this.activeMixerTracks, now);
+    }
+    // Re-anchor the AudioParam timeline at the exact musical position, so a seek
+    // into the middle of a ramp lands on that ramp's value.
+    this.rebaseSampleAccurateAutomation(positionSeconds);
+    if (this.isPlaying && !this.isOfflineRendering && this.transport?.getState().playing) {
+      this.reconcileAutomationAtTransportBoundary();
     }
   }
 
@@ -8763,6 +9289,10 @@ class AudioEngine {
     // completes normally instead of throwing away a finished take.
     this.cancelPunchPreRoll();
     this.playbackGeneration++;
+    this.currentTransportAbsoluteStep = undefined;
+    this.currentTransportStepMeta = undefined;
+    this.currentTransportUnswungAudioTime = undefined;
+    this.cancelScheduledAutomation();
     this.stopActivePlaybackAudio();
     this.isPlaying = false;
     this.stopMasterMeasurementPump();
@@ -8775,6 +9305,8 @@ class AudioEngine {
   }
 
   private currentTransportAbsoluteStep: number | undefined = undefined;
+  private currentTransportStepMeta: TransportStepMetadata | undefined = undefined;
+  private currentTransportUnswungAudioTime: number | undefined = undefined;
 
   private triggerCurrentStep(
     audioTime?: number,
@@ -8897,8 +9429,33 @@ class AudioEngine {
         this.startDueFreezeSources(now, currentGlobalStep, secondsPerStep);
 
         // 1. Evaluate automation clips at current bar & step
+        //
+        // Phase 15: targets whose value lives in a long-lived AudioParam are
+        // scheduled ahead as real AudioParam automation (`setValueAtTime` +
+        // `linearRampToValueAtTime`) by the block below, so they are NOT written
+        // here any more — that per-step write is exactly the staircase this phase
+        // removes.
+        //
+        // The remaining targets keep this evaluation on purpose:
+        //   - `channel_pitch`, `channel_filter_cutoff`, `channel_filter_res` and
+        //     `channel_vol` are model values consumed when a voice is constructed
+        //     or applied through the per-voice gain nodes (no stable AudioParam to
+        //     ramp), so the next note is the only correct consumer;
+        //   - `vst3_param` is owned by the native instrument timeline and must never
+        //     be routed through Web Audio.
+        // See `automation/automationTargetBindings.ts` for the full rationale.
+        // Bind before the loop so the very first scheduled step already knows
+        // which scheduler-backed lanes have a live AudioParam (and therefore must
+        // not also receive the step write).
+        this.bindSampleAccurateAutomationTargets();
         this.activeClips.forEach(clip => {
-          if (clip.type === 'automation' && !clip.mute && !this.isPlaylistLaneMuted(clip) && clip.automationTarget && clip.automationTarget.type !== 'vst3_param' && clip.automationPoints && clip.automationPoints.length >= 2) {
+          if (clip.type === 'automation' && !clip.mute && !this.isPlaylistLaneMuted(clip) && clip.automationTarget && clip.automationPoints && clip.automationPoints.length >= 2) {
+            // Every target is still evaluated here so the take's *model* state
+            // (channel/mixer/slot values) stays current on each step.
+            // `applyAutomationValue` itself defers the AudioParam write to the
+            // scheduler whenever the lane is bound to a live AudioParam, so the
+            // audible curve comes from the scheduled timeline rather than from
+            // per-step smoothing.
             const currentTotalBar = barIdx + (this.currentStep / stepsBar);
             if (currentTotalBar >= clip.startBar && currentTotalBar <= clip.startBar + clip.lengthBars) {
               const relX = (currentTotalBar - clip.startBar) / clip.lengthBars;
@@ -8907,6 +9464,38 @@ class AudioEngine {
             }
           }
         });
+
+        // Phase 15: schedule the AudioParam-backed lanes for this step window.
+        // Anchor to the unswung step audio time and wrapped timeline step (with
+        // loop-range endStep capping ramps so wrapped loop passes stay clean).
+        const stepMeta = this.currentTransportStepMeta;
+        const automationAnchorAudioTime = !this.isOfflineRendering && this.isPlaying
+          ? (this.currentTransportUnswungAudioTime
+              ?? (unswungStepAudioTime
+                ?? (now - (grooveOffsetSecondsArg ?? (this.currentStep % 2 === 1 ? swingOffsetSecondsForStep(this.swing, secondsPerStep) : 0)))))
+          : now;
+        const automationTimelineStep = stepMeta
+          ? stepMeta.anchorTimelineStep
+          : transportAbsoluteStep !== undefined
+            ? transportAbsoluteStep
+            : (Math.max(1, this.currentBar) - 1) * stepsBar + (this.currentStep % stepsBar);
+        const automationWindowSteps = stepMeta ? stepMeta.windowSteps : 1;
+        const automationSecondsPerStep = stepMeta ? stepMeta.stepDurationSeconds : undefined;
+        const automationMaxEndStep = stepMeta
+          ? stepMeta.songLoop?.endStep
+          : (this.resolveSongLoopStepRange()?.endStep ?? undefined);
+        // Offline renders schedule their whole automation timeline once, before
+        // `startRendering()` (see `scheduleOfflineAutomationTimeline`), so the
+        // live per-step window must not double-write it.
+        if (!this.isOfflineRendering) {
+          this.scheduleSampleAccurateAutomationForStep(
+            automationAnchorAudioTime,
+            automationTimelineStep,
+            automationWindowSteps,
+            automationSecondsPerStep,
+            automationMaxEndStep,
+          );
+        }
 
         this.activeClips.forEach(clip => {
           if (clip.type === 'pattern') {

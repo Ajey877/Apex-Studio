@@ -69,6 +69,32 @@ export class ChorusEffect implements AudioEffect {
   }
 
   setParameter(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'set');
+  }
+
+  scheduleParameterRamp(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'ramp');
+  }
+
+  cancelScheduledParameter(name: string, time: number): void {
+    this.assertAlive();
+    if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
+    switch (name) {
+      case 'rate': this.lfo.frequency.cancelScheduledValues(time); return;
+      case 'depth': this.depth.gain.cancelScheduledValues(time); return;
+      case 'delay':
+        if (this.lfoOffset) this.lfoOffset.offset.cancelScheduledValues(time);
+        else this.delay.delayTime.cancelScheduledValues(time);
+        return;
+      case 'mix':
+        this.dry.gain.cancelScheduledValues(time);
+        this.wet.gain.cancelScheduledValues(time);
+        return;
+      default: throw new Error(`Unknown Chorus effect parameter: ${name}`);
+    }
+  }
+
+  private applyParameter(name: string, value: number, time: number, mode: 'set' | 'ramp'): void {
     this.assertAlive();
     assertFiniteEffectParameter(name, value);
     if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
@@ -78,7 +104,8 @@ export class ChorusEffect implements AudioEffect {
         if (value < 0.05 || value > 20) {
           throw new RangeError('Chorus rate must be between 0.05 and 20 Hz.');
         }
-        this.lfo.frequency.setValueAtTime(value, time);
+        if (mode === 'ramp') this.lfo.frequency.linearRampToValueAtTime(value, time);
+        else this.lfo.frequency.setValueAtTime(value, time);
         return;
       case 'depth':
         if (value < 0 || value > 0.02) {
@@ -88,7 +115,8 @@ export class ChorusEffect implements AudioEffect {
           throw new RangeError('Chorus depth cannot exceed the base delay.');
         }
         this.currentDepthSeconds = value;
-        this.depth.gain.setValueAtTime(value, time);
+        if (mode === 'ramp') this.depth.gain.linearRampToValueAtTime(value, time);
+        else this.depth.gain.setValueAtTime(value, time);
         return;
       case 'delay':
         if (value < 0.005 || value > 0.08) {
@@ -99,17 +127,24 @@ export class ChorusEffect implements AudioEffect {
         }
         this.currentDelaySeconds = value;
         if (this.lfoOffset) {
-          this.lfoOffset.offset.setValueAtTime(value, time);
+          if (mode === 'ramp') this.lfoOffset.offset.linearRampToValueAtTime(value, time);
+          else this.lfoOffset.offset.setValueAtTime(value, time);
         } else {
-          this.delay.delayTime.setValueAtTime(value, time);
+          if (mode === 'ramp') this.delay.delayTime.linearRampToValueAtTime(value, time);
+          else this.delay.delayTime.setValueAtTime(value, time);
         }
         return;
       case 'mix':
         if (value < 0 || value > 1) {
           throw new RangeError('Chorus mix must be between 0 and 1.');
         }
-        this.dry.gain.setValueAtTime(1 - value, time);
-        this.wet.gain.setValueAtTime(value, time);
+        if (mode === 'ramp') {
+          this.dry.gain.linearRampToValueAtTime(1 - value, time);
+          this.wet.gain.linearRampToValueAtTime(value, time);
+        } else {
+          this.dry.gain.setValueAtTime(1 - value, time);
+          this.wet.gain.setValueAtTime(value, time);
+        }
         return;
       default:
         throw new Error(`Unknown Chorus effect parameter: ${name}`);

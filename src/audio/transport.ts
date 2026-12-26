@@ -16,6 +16,36 @@ export interface SongLoopRange {
   readonly endStep: number;
 }
 
+export interface TransportStepMetadata {
+  /** Timeline step index (integer floor step wrapped at songLoop if active; never unwrapped). */
+  readonly timelineStep: number;
+  /** Exact timeline step at `audioTime` (fractional on first post-seek/post-start fractional step). */
+  readonly anchorTimelineStep: number;
+  /** Duration of this step window in timeline steps (`firstStepRemainingFraction` on fractional first step, else `1`). */
+  readonly windowSteps: number;
+  /** Seconds per 16th-note step in effect for this committed step. */
+  readonly stepDurationSeconds: number;
+  /** Active Song-mode loop range governing this step, or null. */
+  readonly songLoop: SongLoopRange | null;
+}
+
+export interface AutomationScheduleAnchor {
+  /** Earliest safe audio time >= currentTime at/after any already-committed event boundary. */
+  readonly boundaryTime: number;
+  /** Exact timeline step corresponding to `boundaryTime`. */
+  readonly timelineStep: number;
+  /** Remaining steps in the anchor's immediate step window. */
+  readonly windowSteps: number;
+  /** Current step duration in seconds under the active tempo. */
+  readonly stepDurationSeconds: number;
+  /** Active Song-mode loop range governing `[boundaryTime, ...)`, or null. */
+  readonly songLoop: SongLoopRange | null;
+  /** Scheduled audio time of the next uncommitted step (`nextEventTime`). */
+  readonly nextStepTime: number;
+  /** True while the transport is playing. */
+  readonly playing: boolean;
+}
+
 /**
  * Piecewise tempo / loop-wrap segment anchored at an `AudioContext` timestamp.
  *
@@ -95,7 +125,13 @@ export interface SongLoopWrapCancelledEvent extends SongLoopWrapEvent {
 }
 
 export interface TransportCallbacks {
-  onStep?: (step: number, bar: number, audioTime: number, absoluteStep?: number) => void;
+  onStep?: (
+    step: number,
+    bar: number,
+    audioTime: number,
+    absoluteStep?: number,
+    stepMeta?: TransportStepMetadata,
+  ) => void;
   onStateChange?: (state: Readonly<TransportState>) => void;
   /** Fired once when Song Mode reaches the end of the arrangement. */
   onSongEnd?: () => void;
@@ -380,6 +416,49 @@ export class AudioClockTransport {
 
   getSongLoop(): SongLoopRange | null {
     return this.songLoop;
+  }
+
+  /**
+   * Returns the authoritative timeline coordinate and safe cancellation
+   * boundary >= `currentTime` for sample-accurate AudioParam reconciliation
+   * across live tempo, mode, loop, and resume edits.
+   */
+  getAutomationScheduleAnchor(): AutomationScheduleAnchor {
+    const now = this.context.currentTime;
+    if (!this.state.playing) {
+      return {
+        boundaryTime: now,
+        timelineStep: this.state.timelineSteps,
+        windowSteps: 1,
+        stepDurationSeconds: this.stepDurationSeconds,
+        songLoop: this.resolveActiveSongLoop(),
+        nextStepTime: now,
+        playing: false,
+      };
+    }
+    const boundaryTime = Math.max(
+      now,
+      this.lastCommittedEventTime,
+      this.firstStepPending ? this.nextEventTime : -Infinity,
+    );
+    const seg = this.segmentGoverningBoundary(boundaryTime);
+    const stepDurationSeconds = seg?.stepDurationSeconds ?? this.stepDurationSeconds;
+    const atBoundary = this.evaluateClockAt(boundaryTime);
+    const rawWindowSteps = this.firstStepPending && Math.abs(boundaryTime - this.nextEventTime) <= TIME_EPSILON
+      ? this.firstStepRemainingFraction
+      : this.nextEventTime > boundaryTime + TIME_EPSILON
+        ? (this.nextEventTime - boundaryTime) / stepDurationSeconds
+        : 1;
+    const windowSteps = Number.isFinite(rawWindowSteps) && rawWindowSteps > STEP_EPSILON ? rawWindowSteps : 1;
+    return {
+      boundaryTime,
+      timelineStep: atBoundary.timelineSteps,
+      windowSteps,
+      stepDurationSeconds,
+      songLoop: this.state.mode === 'song' ? (seg?.songLoop ?? null) : null,
+      nextStepTime: this.nextEventTime,
+      playing: true,
+    };
   }
 
   /**
@@ -885,11 +964,26 @@ export class AudioClockTransport {
       const unwrappedStep = this.nextUnwrappedStep;
       const stepSegment = this.segmentGoverningBoundary(eventTime);
       const stepLoopActive = this.state.mode === 'song' && (stepSegment?.songLoop ?? null) !== null;
+      const stepDurationSeconds = stepSegment?.stepDurationSeconds ?? this.stepDurationSeconds;
 
       if (!stepLoopActive && this.songEndSteps !== null && timelineStep >= this.songEndSteps) {
         this.finishAtSongEnd();
         return;
       }
+
+      const stepWindowSteps = this.firstStepPending && this.firstStepRemainingFraction < 1 - STEP_EPSILON
+        ? this.firstStepRemainingFraction
+        : 1;
+      const anchorTimelineStep = this.firstStepPending && this.firstStepRemainingFraction < 1 - STEP_EPSILON
+        ? timelineStep + (1 - this.firstStepRemainingFraction)
+        : timelineStep;
+      const stepMeta: TransportStepMetadata = {
+        timelineStep,
+        anchorTimelineStep,
+        windowSteps: stepWindowSteps,
+        stepDurationSeconds,
+        songLoop: stepLoopActive ? (stepSegment?.songLoop ?? null) : null,
+      };
 
       this.markPostWrapStepCommitted(eventTime, unwrappedStep);
       this.callbacks.onStep?.(
@@ -897,6 +991,7 @@ export class AudioClockTransport {
         Math.floor(timelineStep / this.stepsPerBar) + 1,
         eventTime,
         unwrappedStep,
+        stepMeta,
       );
       if (!this.state.playing || this.lifecycleEpoch !== epoch) return;
 

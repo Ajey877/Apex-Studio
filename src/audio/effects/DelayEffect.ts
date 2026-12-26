@@ -43,6 +43,28 @@ export class DelayEffect implements AudioEffect {
   }
 
   setParameter(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'set');
+  }
+
+  scheduleParameterRamp(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'ramp');
+  }
+
+  cancelScheduledParameter(name: string, time: number): void {
+    this.assertAlive();
+    if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
+    switch (name) {
+      case 'delayTime': this.delay.delayTime.cancelScheduledValues(time); return;
+      case 'feedback': this.feedback.gain.cancelScheduledValues(time); return;
+      case 'mix':
+        this.dry.gain.cancelScheduledValues(time);
+        this.wet.gain.cancelScheduledValues(time);
+        return;
+      default: throw new Error(`Unknown Delay effect parameter: ${name}`);
+    }
+  }
+
+  private applyParameter(name: string, value: number, time: number, mode: 'set' | 'ramp'): void {
     this.assertAlive();
     assertFiniteEffectParameter(name, value);
     if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
@@ -52,20 +74,27 @@ export class DelayEffect implements AudioEffect {
         if (value < 0 || value > 10) {
           throw new RangeError('Delay time must be between 0 and 10 seconds.');
         }
-        this.delay.delayTime.setValueAtTime(value, time);
+        if (mode === 'ramp') this.delay.delayTime.linearRampToValueAtTime(value, time);
+        else this.delay.delayTime.setValueAtTime(value, time);
         return;
       case 'feedback':
         if (value < 0 || value >= 0.99) {
           throw new RangeError('Delay feedback must be between 0 and less than 0.99.');
         }
-        this.feedback.gain.setValueAtTime(value, time);
+        if (mode === 'ramp') this.feedback.gain.linearRampToValueAtTime(value, time);
+        else this.feedback.gain.setValueAtTime(value, time);
         return;
       case 'mix':
         if (value < 0 || value > 1) {
           throw new RangeError('Delay mix must be between 0 and 1.');
         }
-        this.dry.gain.setValueAtTime(1 - value, time);
-        this.wet.gain.setValueAtTime(value, time);
+        if (mode === 'ramp') {
+          this.dry.gain.linearRampToValueAtTime(1 - value, time);
+          this.wet.gain.linearRampToValueAtTime(value, time);
+        } else {
+          this.dry.gain.setValueAtTime(1 - value, time);
+          this.wet.gain.setValueAtTime(value, time);
+        }
         return;
       default:
         throw new Error(`Unknown Delay effect parameter: ${name}`);

@@ -49,6 +49,27 @@ export class SaturationEffect implements AudioEffect {
   }
 
   setParameter(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'set');
+  }
+
+  scheduleParameterRamp(name: string, value: number, time: number): void {
+    this.applyParameter(name, value, time, 'ramp');
+  }
+
+  cancelScheduledParameter(name: string, time: number): void {
+    this.assertAlive();
+    if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
+    switch (name) {
+      case 'drive': this.preGain.gain.cancelScheduledValues(time); return;
+      case 'mix':
+        this.dry.gain.cancelScheduledValues(time);
+        this.wet.gain.cancelScheduledValues(time);
+        return;
+      default: throw new Error(`Unknown Saturation effect parameter: ${name}`);
+    }
+  }
+
+  private applyParameter(name: string, value: number, time: number, mode: 'set' | 'ramp'): void {
     this.assertAlive();
     assertFiniteEffectParameter(name, value);
     if (!Number.isFinite(time)) throw new Error('Effect parameter time must be finite.');
@@ -56,12 +77,18 @@ export class SaturationEffect implements AudioEffect {
     switch (name) {
       case 'drive':
         this.validateDrive(value);
-        this.preGain.gain.setValueAtTime(SaturationEffect.driveGain(value), time);
+        if (mode === 'ramp') this.preGain.gain.linearRampToValueAtTime(SaturationEffect.driveGain(value), time);
+        else this.preGain.gain.setValueAtTime(SaturationEffect.driveGain(value), time);
         return;
       case 'mix':
         this.validateMix(value);
-        this.dry.gain.setValueAtTime(1 - value, time);
-        this.wet.gain.setValueAtTime(value, time);
+        if (mode === 'ramp') {
+          this.dry.gain.linearRampToValueAtTime(1 - value, time);
+          this.wet.gain.linearRampToValueAtTime(value, time);
+        } else {
+          this.dry.gain.setValueAtTime(1 - value, time);
+          this.wet.gain.setValueAtTime(value, time);
+        }
         return;
       default:
         throw new Error(`Unknown Saturation effect parameter: ${name}`);

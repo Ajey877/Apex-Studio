@@ -53,6 +53,10 @@ function createEffect(disposed: string[]): AudioEffect {
     setParameter(name, value) {
       if (!Number.isFinite(value)) throw new Error(`bad ${name}`);
     },
+    scheduleParameterRamp(name, value) {
+      if (!Number.isFinite(value)) throw new Error(`bad ${name}`);
+    },
+    cancelScheduledParameter() {},
     dispose() {
       disposed.push('test-effect');
     },
