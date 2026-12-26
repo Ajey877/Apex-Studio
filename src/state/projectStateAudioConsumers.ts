@@ -43,6 +43,7 @@ export interface AudioFieldRegistry {
 export const PROJECT_STATE_AUDIO_FIELDS: AudioFieldRegistry = {
   'playlistClips[].patternScope': { classification: 'consumed', consumer: 'audioEngine.ts:resolvePlaylistClipLoopLengthSteps / state/patternContent', note: 'Explicit all-channel pattern scheduling, absent preserves legacy clips.' },
   'playlistClips[].audioMixerTrackId': { classification: 'consumed', consumer: 'audioEngine.ts:playAudioClipWithFades', note: 'Pre-master lane bounces return to Master instead of a second lane insert pass.' },
+  'playlistClips[].gainDb': { classification: 'consumed', consumer: 'audioEngine.ts:scheduleClipSource (per-instance clipLevelGain stage) + audio/clipGain.ts', note: 'Phase 17: non-destructive per-audio-clip gain in dB (−60…+12, absent = 0 dB unity). Read in the single clip voice builder shared by live playback, renderTimelineOffline, stems and lane bounce; pattern/automation clips never read it and normalizeProjectState strips it from them.' },
   // ---- ProjectMetadata ----
   'meta.bpm':              { classification: 'consumed', consumer: 'audioEngine.ts:setBpm / transport', note: 'Drives transport tempo.' },
   'meta.swing':            { classification: 'consumed', consumer: 'audioEngine.ts:setSwing / swingOffsetSecondsForStep', note: 'Shifts every off-step.' },

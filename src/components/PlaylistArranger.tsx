@@ -31,6 +31,13 @@ import { PlaylistTrack, PlaylistClip, Pattern, Channel, AutomationTargetType, Ar
 import type { AutomationRecordingMode } from '../types/daw';
 import { AUTOMATION_RECORDING_MODES } from '../types/daw';
 import { audioEngine, resolvePlaylistClipLoopLengthSteps } from '../audio/audioEngine';
+import {
+  CLIP_GAIN_MAX_DB,
+  CLIP_GAIN_MIN_DB,
+  CLIP_GAIN_STEP_DB,
+  formatClipGainDb,
+  normalizeClipGainDb,
+} from '../audio/clipGain';
 import { orderClipsForTakeRendering } from '../audio/takeLaneManager';
 import { findLaneBouncePatternClip, resolvePlaylistBounceTarget } from './playlistBounceTarget';
 import { isFullPatternPlaylistClip, resolvePlaylistClipChannels, findPatternForClip, resolveClipChannelContent, resolvePatternChannelContent, withPatternChannelContent } from '../state/patternContent';
@@ -51,6 +58,7 @@ import {
 import {
   createFullPatternPlaylistClip,
   setPlaylistClipPattern,
+  setPlaylistClipGainDb,
   deletePlaylistClip,
   duplicatePlaylistClip,
   movePlaylistClip,
@@ -281,6 +289,63 @@ const AUTOMATION_MODE_DESCRIPTIONS: Record<AutomationRecordingMode, string> = {
 
 export const automationModeDescription = (mode: AutomationRecordingMode): string =>
   AUTOMATION_MODE_DESCRIPTIONS[mode] ?? AUTOMATION_MODE_DESCRIPTIONS.read;
+
+/**
+ * Phase 17 — non-destructive per-audio-clip gain for the selection inspector.
+ *
+ * A compact slider (keyboard-operable natively: focus it and use the arrow
+ * keys for exact 0.1 dB steps) bracketed by the playlist interaction
+ * start/end hooks, so a whole drag — or a run of keyboard steps until blur —
+ * lands as ONE history entry instead of one per intermediate value
+ * (`App.handlePlaylistInteractionStart/End` + the semantically-equal commit
+ * guard make the focus/pointer bracketing idempotent). Unity is explicit:
+ * at 0.0 dB the readout says "(unity)"; away from unity a reset button
+ * returns the clip to exactly 0.0 dB.
+ */
+export const ClipGainControl: React.FC<{
+  gainDb?: number;
+  onSetGainDb: (gainDb: number) => void;
+  onInteractionStart?: () => void;
+  onInteractionEnd?: () => void;
+}> = ({ gainDb, onSetGainDb, onInteractionStart, onInteractionEnd }) => {
+  const db = normalizeClipGainDb(gainDb);
+  const isUnity = db === 0;
+  return (
+    <span className="ml-2 flex items-center gap-1.5" data-clip-gain-control>
+      <label htmlFor="selected-clip-gain">Gain:</label>
+      <input
+        id="selected-clip-gain"
+        type="range"
+        min={CLIP_GAIN_MIN_DB}
+        max={CLIP_GAIN_MAX_DB}
+        step={CLIP_GAIN_STEP_DB}
+        value={db}
+        aria-label="Clip gain in decibels"
+        title="Clip gain — non-destructive, this clip only"
+        className="w-24 h-1 accent-[var(--apex-accent)] bg-[var(--apex-chrome-inset)] rounded cursor-pointer"
+        onPointerDown={() => onInteractionStart?.()}
+        onPointerUp={() => onInteractionEnd?.()}
+        onFocus={() => onInteractionStart?.()}
+        onBlur={() => onInteractionEnd?.()}
+        onChange={(event) => onSetGainDb(Number(event.target.value))}
+      />
+      <strong aria-live="polite">{formatClipGainDb(db)}</strong>
+      {isUnity ? (
+        <span className="text-[var(--apex-text-3)]">(unity)</span>
+      ) : (
+        <button
+          type="button"
+          onClick={() => onSetGainDb(0)}
+          className="px-1.5 py-0.5 bg-[var(--apex-surface-3)] rounded hover:bg-[var(--apex-state-hover)]"
+          title="Reset clip gain to 0.0 dB (unity)"
+          aria-label="Reset clip gain to unity (0.0 dB)"
+        >
+          0 dB
+        </button>
+      )}
+    </span>
+  );
+};
 
 export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
   tracks,
@@ -1908,6 +1973,20 @@ export const PlaylistArranger: React.FC<PlaylistArrangerProps> = ({
                 >
                   +
                 </button>
+
+                <ClipGainControl
+                  gainDb={selectedClip.gainDb}
+                  onSetGainDb={(gainDb) => {
+                    try {
+                      onUpdateClips(setPlaylistClipGainDb(clips, selectedClip.id, gainDb));
+                    } catch {
+                      setStatusMessage('Clip gain could not be applied to that clip.');
+                      setTimeout(() => setStatusMessage(null), 2000);
+                    }
+                  }}
+                  onInteractionStart={() => onPlaylistInteractionStart?.('move')}
+                  onInteractionEnd={() => onPlaylistInteractionEnd?.()}
+                />
               </div>
             )}
 
