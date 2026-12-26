@@ -291,16 +291,33 @@ export const automationModeDescription = (mode: AutomationRecordingMode): string
   AUTOMATION_MODE_DESCRIPTIONS[mode] ?? AUTOMATION_MODE_DESCRIPTIONS.read;
 
 /**
+ * Keys that step a native range input. The first press opens the keyboard
+ * interaction; repeats only adjust the value, grouped until blur.
+ */
+const CLIP_GAIN_ADJUSTMENT_KEYS = new Set([
+  'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown',
+]);
+
+/**
  * Phase 17 — non-destructive per-audio-clip gain for the selection inspector.
  *
  * A compact slider (keyboard-operable natively: focus it and use the arrow
- * keys for exact 0.1 dB steps) bracketed by the playlist interaction
- * start/end hooks, so a whole drag — or a run of keyboard steps until blur —
- * lands as ONE history entry instead of one per intermediate value
- * (`App.handlePlaylistInteractionStart/End` + the semantically-equal commit
- * guard make the focus/pointer bracketing idempotent). Unity is explicit:
- * at 0.0 dB the readout says "(unity)"; away from unity a reset button
- * returns the clip to exactly 0.0 dB.
+ * keys for exact 0.1 dB steps). Unity is explicit: at 0.0 dB the readout
+ * says "(unity)"; away from unity a reset button returns the clip to
+ * exactly 0.0 dB.
+ *
+ * History grouping (`App.handlePlaylistInteractionStart/End` defers the
+ * commit while active, then records ONE 'Playlist interaction' entry):
+ * pointer drags and keyboard runs are independent modalities that share a
+ * single strictly-paired start/end. Focus alone starts nothing — a mouse
+ * click leaves the slider focused after pointer-up, so the first arrow-key
+ * press must open a FRESH keyboard interaction (grouped until blur) rather
+ * than relying on a focus event that will never fire again. Pointer-up
+ * ends only the pointer modality; the interaction commits when the last
+ * active modality ends (pointer-up/cancel, or blur for keyboard).
+ * `pointercancel`, a window-level pointer-up outside the slider, and
+ * unmount all terminate the pointer modality so the App-level interaction
+ * lock can never be left stuck active.
  */
 export const ClipGainControl: React.FC<{
   gainDb?: number;
@@ -310,6 +327,52 @@ export const ClipGainControl: React.FC<{
 }> = ({ gainDb, onSetGainDb, onInteractionStart, onInteractionEnd }) => {
   const db = normalizeClipGainDb(gainDb);
   const isUnity = db === 0;
+
+  const interactionStartedRef = useRef(false);
+  const pointerActiveRef = useRef(false);
+  const keyboardActiveRef = useRef(false);
+  const onInteractionStartRef = useRef(onInteractionStart);
+  onInteractionStartRef.current = onInteractionStart;
+  const onInteractionEndRef = useRef(onInteractionEnd);
+  onInteractionEndRef.current = onInteractionEnd;
+
+  const beginInteraction = () => {
+    if (interactionStartedRef.current) return;
+    interactionStartedRef.current = true;
+    onInteractionStartRef.current?.();
+  };
+  const endInteractionIfIdle = () => {
+    if (!interactionStartedRef.current) return;
+    if (pointerActiveRef.current || keyboardActiveRef.current) return;
+    interactionStartedRef.current = false;
+    onInteractionEndRef.current?.();
+  };
+  const endPointerModality = () => {
+    if (!pointerActiveRef.current) return;
+    pointerActiveRef.current = false;
+    endInteractionIfIdle();
+  };
+
+  // Safety net for interrupted pointer interactions: a pointer released
+  // outside the slider (or cancelled by the browser/OS) still reaches the
+  // window, and unmounting mid-interaction (selection cleared, view switch)
+  // must release the App-level lock instead of leaving it stuck active.
+  useEffect(() => {
+    window.addEventListener('pointerup', endPointerModality);
+    window.addEventListener('pointercancel', endPointerModality);
+    return () => {
+      window.removeEventListener('pointerup', endPointerModality);
+      window.removeEventListener('pointercancel', endPointerModality);
+      if (interactionStartedRef.current) {
+        interactionStartedRef.current = false;
+        pointerActiveRef.current = false;
+        keyboardActiveRef.current = false;
+        onInteractionEndRef.current?.();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- refs-only handlers are stable by construction
+  }, []);
+
   return (
     <span className="ml-2 flex items-center gap-1.5" data-clip-gain-control>
       <label htmlFor="selected-clip-gain">Gain:</label>
@@ -323,11 +386,34 @@ export const ClipGainControl: React.FC<{
         aria-label="Clip gain in decibels"
         title="Clip gain — non-destructive, this clip only"
         className="w-24 h-1 accent-[var(--apex-accent)] bg-[var(--apex-chrome-inset)] rounded cursor-pointer"
-        onPointerDown={() => onInteractionStart?.()}
-        onPointerUp={() => onInteractionEnd?.()}
-        onFocus={() => onInteractionStart?.()}
-        onBlur={() => onInteractionEnd?.()}
-        onChange={(event) => onSetGainDb(Number(event.target.value))}
+        onPointerDown={() => {
+          pointerActiveRef.current = true;
+          beginInteraction();
+        }}
+        onPointerUp={endPointerModality}
+        onPointerCancel={endPointerModality}
+        onKeyDown={(event) => {
+          if (CLIP_GAIN_ADJUSTMENT_KEYS.has(event.key)) {
+            keyboardActiveRef.current = true;
+            beginInteraction();
+          }
+        }}
+        onBlur={() => {
+          keyboardActiveRef.current = false;
+          endInteractionIfIdle();
+        }}
+        onChange={(event) => {
+          // Fallback for adjustments that reach change without a handled
+          // keydown (assistive technology): anything not under an active
+          // pointer belongs to a keyboard session grouped until blur. The
+          // interaction is opened BEFORE publishing the value, in the same
+          // tick, so App defers this change into the grouped entry.
+          if (!pointerActiveRef.current) {
+            keyboardActiveRef.current = true;
+            beginInteraction();
+          }
+          onSetGainDb(Number(event.target.value));
+        }}
       />
       <strong aria-live="polite">{formatClipGainDb(db)}</strong>
       {isUnity ? (

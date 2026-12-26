@@ -13,8 +13,10 @@
  * Keyboard behaviour is the native range-input contract (focus + arrows move
  * by `step`); the component reads `Number(event.target.value)` into the
  * single `normalizeClipGainDb` contract on change, which the persistence
- * suite proves clamps/rounds. No DOM keyboard driver exists in this repo's
- * Node tests, so no keyboard event is claimed beyond the rendered input.
+ * suite proves clamps/rounds. The pointer/keyboard history-grouping
+ * lifecycle is proven with real mouse/keyboard events in
+ * `browser-tests/phase17ClipGainInteraction.spec.ts`; the source pins below
+ * only guard the wiring shape.
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -84,10 +86,14 @@ describe('Phase 17: clip gain inspector control', () => {
     // Number(...) and the inspector routes it through setPlaylistClipGainDb,
     // which normalizes via clipGain.ts — so keyboard steps always land on
     // the same clamp/round rule as persistence, never a raw input value.
+    // Pointer/keyboard interaction lifecycle behaviour itself is proven by
+    // real DOM events in browser-tests/phase17ClipGainInteraction.spec.ts.
     const source = readFileSync(new URL('./PlaylistArranger.tsx', import.meta.url), 'utf8');
-    assert.match(source, /onChange=\{\(event\) => onSetGainDb\(Number\(event\.target\.value\)\)\}/);
+    assert.match(source, /onSetGainDb\(Number\(event\.target\.value\)\)/);
     assert.match(source, /setPlaylistClipGainDb\(clips, selectedClip\.id, gainDb\)/);
     assert.match(source, /onPlaylistInteractionStart\?\.\('move'\)/, 'drags coalesce into one history entry');
     assert.match(source, /onPlaylistInteractionEnd\?\.\(\)/);
+    assert.match(source, /CLIP_GAIN_ADJUSTMENT_KEYS/, 'arrow-key presses open the keyboard history interaction');
+    assert.match(source, /onPointerCancel=/, 'interrupted pointer interactions must end the interaction');
   });
 });
