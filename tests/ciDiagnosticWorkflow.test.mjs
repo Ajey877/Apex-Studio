@@ -6,6 +6,12 @@
 // and the job ends as a failure. So the diagnostic never ran in exactly the
 // situation it exists for - after the five-run gate had failed.
 //
+// The diagnostic has since moved out of routine PR validation: it now runs only
+// on the nightly schedule and on manual dispatch, while the gating five-run
+// acceptance still runs on every pull request. These assertions pin both halves
+// of that - ordinary PR/push events skip the sixty runs, scheduled/manual
+// events run them, and a failed five-run gate still does not suppress them.
+//
 // These assertions are about the workflow's control flow, not about any measured
 // timing. They check the conditions and the flags that decide what runs, in what
 // order, and which of them may fail the job.
@@ -20,6 +26,9 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const workflow = YAML.load(
   readFileSync(path.join(root, '.github', 'workflows', 'desktop-validation.yml'), 'utf8'),
 );
+
+// YAML 1.1 parsers read the bare `on:` key as boolean true; accept either form.
+const triggers = workflow.on ?? workflow[true] ?? workflow['on'];
 
 const job = Object.values(workflow.jobs).find((candidate) =>
   (candidate.steps || []).some((step) => String(step.name).includes('Cold-start deadline')));
@@ -41,79 +50,109 @@ const byId = Object.fromEntries(job.steps.filter((s) => s.id).map((s) => [s.id, 
 const indexOf = (s) => job.steps.indexOf(s);
 
 // Evaluates the workflow's own condition language for the operators it actually
-// uses here (&&, ||, ==, !cancelled(), always()), so the assertions exercise the
-// real expression rather than a restatement of it. Returns the boolean value of
-// the expression for one scenario.
-function evaluates(ifExpression, { cancelled, outcomes }) {
+// uses here (&&, ||, ==, parentheses, !cancelled(), always(), runner.os,
+// github.event_name, steps.<id>.outcome), so the assertions exercise the real
+// expression rather than a restatement of it. Returns the boolean value of the
+// expression for one scenario. After substitution only string/boolean literals,
+// ==, &&, || and parentheses remain, which evaluate with the same precedence
+// GitHub Actions uses (&& binds tighter than ||; parentheses group first).
+function evaluates(ifExpression, {
+  cancelled, outcomes, runnerOs = 'Windows', eventName = 'pull_request',
+}) {
   const flat = String(ifExpression)
     .replace(/steps\.([\w-]+)\.outcome/g, (_, id) => JSON.stringify(outcomes[id] ?? 'skipped'))
+    .replace(/github\.event_name/g, JSON.stringify(eventName))
+    .replace(/runner\.os/g, JSON.stringify(runnerOs))
     .replace(/!cancelled\(\)/g, String(!cancelled))
     .replace(/always\(\)/g, 'true')
     .replace(/success\(\)/g, 'true')
-    .replace(/failure\(\)/g, 'false')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const tokens = flat.split(' ').filter(Boolean);
-  // Collapse `left == right` into a single boolean token first.
-  const values = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i];
-    if (tokens[i + 1] === '==') {
-      const unquote = (v) => v.replace(/^['"]|['"]$/g, '');
-      const left = unquote(token);
-      const right = unquote(tokens[i + 2]);
-      values.push(left === right);
-      i += 2;
-      continue;
-    }
-    if (token === '&&' || token === '||') { values.push(token); continue; }
-    values.push(token === 'true');
-  }
-  // Flat left-to-right fold; these expressions mix no precedence levels.
-  let acc = values[0];
-  for (let i = 1; i < values.length; i += 2) {
-    acc = values[i] === '&&' ? acc && values[i + 1] : acc || values[i + 1];
-  }
-  return Boolean(acc);
+    .replace(/failure\(\)/g, 'false');
+  // eslint-disable-next-line no-new-func -- `flat` is literals/operators only (see above).
+  return Boolean(Function(`return (${flat});`)());
 }
+
+const PREREQUISITES_OK = {
+  'windows-package-dir': 'success',
+  'native-helper-build': 'success',
+};
 
 const scenarios = {
   'gate passed, everything ran': {
     cancelled: false,
     runnerOs: 'Windows',
-    outcomes: { 'windows-package-dir': 'success', 'native-helper-build': 'success' },
+    eventName: 'schedule',
+    outcomes: { ...PREREQUISITES_OK },
   },
   'gate FAILED, prerequisites succeeded': {
     cancelled: false,
     runnerOs: 'Windows',
-    outcomes: { 'windows-package-dir': 'success', 'native-helper-build': 'success' },
+    eventName: 'schedule',
+    outcomes: { ...PREREQUISITES_OK },
   },
   'packaging failed, so there is nothing to measure': {
     cancelled: false,
     runnerOs: 'Windows',
+    eventName: 'schedule',
     outcomes: { 'windows-package-dir': 'failure', 'native-helper-build': 'success' },
   },
   'helper build failed, so there is nothing to measure': {
     cancelled: false,
     runnerOs: 'Windows',
+    eventName: 'schedule',
     outcomes: { 'windows-package-dir': 'success', 'native-helper-build': 'failure' },
   },
   'run was cancelled': {
     cancelled: true,
     runnerOs: 'Windows',
-    outcomes: { 'windows-package-dir': 'success', 'native-helper-build': 'success' },
+    eventName: 'schedule',
+    outcomes: { ...PREREQUISITES_OK },
   },
   'not Windows': {
     cancelled: false,
     runnerOs: 'Linux',
-    outcomes: { 'windows-package-dir': 'success', 'native-helper-build': 'success' },
+    eventName: 'schedule',
+    outcomes: { ...PREREQUISITES_OK },
+  },
+  'pull request, prerequisites succeeded': {
+    cancelled: false,
+    runnerOs: 'Windows',
+    eventName: 'pull_request',
+    outcomes: { ...PREREQUISITES_OK },
+  },
+  'push, prerequisites succeeded': {
+    cancelled: false,
+    runnerOs: 'Windows',
+    eventName: 'push',
+    outcomes: { ...PREREQUISITES_OK },
+  },
+  'manual dispatch, prerequisites succeeded': {
+    cancelled: false,
+    runnerOs: 'Windows',
+    eventName: 'workflow_dispatch',
+    outcomes: { ...PREREQUISITES_OK },
+  },
+  'manual dispatch, gate FAILED, prerequisites succeeded': {
+    cancelled: false,
+    runnerOs: 'Windows',
+    eventName: 'workflow_dispatch',
+    outcomes: { ...PREREQUISITES_OK },
+  },
+  'schedule, diagnostic FAILED': {
+    cancelled: false,
+    runnerOs: 'Windows',
+    eventName: 'schedule',
+    outcomes: { ...PREREQUISITES_OK, 'native-diagnostic': 'failure' },
+  },
+  'manual dispatch, diagnostic FAILED': {
+    cancelled: false,
+    runnerOs: 'Windows',
+    eventName: 'workflow_dispatch',
+    outcomes: { ...PREREQUISITES_OK, 'native-diagnostic': 'failure' },
   },
 };
 
 function runsWhen(expression, scenario) {
-  const withRunner = String(expression ?? 'true').replace(/runner\.os == '(\w+)'/g,
-    (_, os) => String(os === scenario.runnerOs));
-  return evaluates(withRunner, scenario);
+  return evaluates(expression ?? 'true', scenario);
 }
 
 test('the diagnostic runs after a failed five-run gate, not only after a passing one', () => {
@@ -309,5 +348,123 @@ test('both verdicts are recorded, and separately', () => {
   assert.ok(
     String(diagnosticVerdict.run).includes('never gates'),
     'the step states plainly that the diagnostic does not gate',
+  );
+});
+
+test('the workflow is triggered nightly and by manual dispatch, in addition to pull requests and pushes', () => {
+  assert.ok(triggers, 'the workflow must declare triggers');
+  assert.ok(
+    triggers.pull_request,
+    'pull requests still trigger the workflow (the five-run gate runs on every PR)',
+  );
+  assert.ok(triggers.push, 'pushes still trigger the workflow');
+  assert.ok(
+    Array.isArray(triggers.schedule),
+    'a schedule trigger must exist for the nightly diagnostic',
+  );
+  const crons = triggers.schedule.map((entry) => entry.cron);
+  assert.ok(
+    crons.includes('0 2 * * *'),
+    `the nightly diagnostic must be scheduled daily at 02:00 UTC, got ${JSON.stringify(crons)}`,
+  );
+  assert.ok(
+    'workflow_dispatch' in triggers,
+    'manual workflow_dispatch execution must be available for the diagnostic',
+  );
+});
+
+test('pull-request and push events run the five-run gate but skip the sixty-run diagnostic', () => {
+  for (const name of ['pull request, prerequisites succeeded', 'push, prerequisites succeeded']) {
+    assert.equal(
+      runsWhen(gate.if, scenarios[name]),
+      true,
+      `${name} must still run the gating five-run acceptance`,
+    );
+    assert.equal(
+      runsWhen(diagnostic.if, scenarios[name]),
+      false,
+      `${name} must skip the sixty-run diagnostic: ordinary PR validation no longer pays for it`,
+    );
+    assert.equal(
+      runsWhen(diagnosticUpload.if, scenarios[name]),
+      false,
+      `${name} must not upload diagnostic evidence that was never produced`,
+    );
+    assert.equal(
+      runsWhen(diagnosticVerdict.if, scenarios[name]),
+      false,
+      `${name} must not record a diagnostic verdict for a diagnostic that did not run`,
+    );
+  }
+  assert.equal(
+    gate.env.APEX_NATIVE_MONITORING_RUNS,
+    '5',
+    'the gate that remains on every PR stays at five repetitions',
+  );
+});
+
+test('scheduled and manual events run the sixty-run diagnostic', () => {
+  for (const name of ['gate passed, everything ran', 'manual dispatch, prerequisites succeeded']) {
+    assert.equal(
+      runsWhen(diagnostic.if, scenarios[name]),
+      true,
+      `${name} must run the diagnostic`,
+    );
+    assert.equal(
+      runsWhen(diagnosticUpload.if, scenarios[name]),
+      true,
+      `${name} must upload the diagnostic evidence afterwards`,
+    );
+  }
+  // Pin the mechanism in words as well as by evaluation: the event whitelist.
+  assert.match(String(diagnostic.if), /github\.event_name == 'schedule'/);
+  assert.match(String(diagnostic.if), /github\.event_name == 'workflow_dispatch'/);
+});
+
+test('a failed five-run gate does not suppress the scheduled or manual diagnostic', () => {
+  assert.equal(
+    runsWhen(diagnostic.if, scenarios['gate FAILED, prerequisites succeeded']),
+    true,
+    'on the nightly schedule a gate failure still leaves the diagnostic evidence to collect',
+  );
+  assert.equal(
+    runsWhen(diagnostic.if, scenarios['manual dispatch, gate FAILED, prerequisites succeeded']),
+    true,
+    'on manual dispatch a gate failure still leaves the diagnostic evidence to collect',
+  );
+  // The proviso: without the packaged executable or the native helper there is
+  // nothing to measure, even on schedule/manual events.
+  for (const name of [
+    'packaging failed, so there is nothing to measure',
+    'helper build failed, so there is nothing to measure',
+  ]) {
+    assert.equal(
+      runsWhen(diagnostic.if, scenarios[name]),
+      false,
+      `${name} must skip the diagnostic even on schedule/manual events`,
+    );
+  }
+});
+
+test('diagnostic artifacts are still uploaded when the diagnostic itself fails', () => {
+  for (const name of ['schedule, diagnostic FAILED', 'manual dispatch, diagnostic FAILED']) {
+    assert.equal(
+      runsWhen(diagnosticUpload.if, scenarios[name]),
+      true,
+      `${name}: the evidence upload must run despite the diagnostic failure`,
+    );
+    assert.equal(
+      runsWhen(diagnosticVerdict.if, scenarios[name]),
+      true,
+      `${name}: the verdict must still be recorded despite the diagnostic failure`,
+    );
+  }
+  assert.ok(
+    String(diagnosticUpload.if).includes('always()'),
+    'the upload opts out of the implicit success() condition so a failed diagnostic still uploads',
+  );
+  assert.ok(
+    !/native-diagnostic\.outcome/.test(String(diagnosticUpload.if)),
+    'the upload must not be conditioned on the diagnostic outcome (continue-on-error forces it)',
   );
 });

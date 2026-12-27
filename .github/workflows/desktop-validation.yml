@@ -5,6 +5,15 @@ on:
     branches: [main, phase-5-5-song-mode-verification]
   push:
     branches: [main, phase-5.5-hardening, phase-5-5-song-mode-verification, phase-11-release-parity-validation]
+  # The sixty-run cold-start diagnostic below is long (timeout 150 minutes) and
+  # non-gating, so it no longer runs on ordinary pull-request/push validation.
+  # It runs nightly (02:00 UTC, default branch only, as GitHub requires for
+  # schedules) and on manual dispatch, reusing this workflow's existing
+  # Windows packaging and native-helper preparation. The gating five-run
+  # acceptance still runs on every pull request below.
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -122,6 +131,13 @@ jobs:
       # pass, and continue-on-error keeps a diagnostic miss from masking the gating
       # result.
       #
+      # SCHEDULED/MANUAL ONLY: this step runs solely on the nightly schedule and on
+      # workflow_dispatch (see the triggers above), never on pull_request or push,
+      # so ordinary PR validation stays independent of the long diagnostic. The
+      # five-run gate above still runs on every pull request. On a scheduled/manual
+      # execution the diagnostic reuses the packaging and helper build from this
+      # same job instead of duplicating workflow logic in a second workflow.
+      #
       # Reporting is ONE aggregate annotation for every repetition plus full detail
       # for the failures and repetition 1 - not one annotation per repetition, which
       # hit GitHub's annotation-count cap and silently dropped most of them.
@@ -134,13 +150,16 @@ jobs:
       # separately below so the two verdicts are never conflated.
       # !cancelled() rather than always(), so a cancelled run is not resurrected.
       # The two prerequisite outcomes are required because without the packaged
-      # executable and the native helper there is nothing to measure.
+      # executable and the native helper there is nothing to measure: on a
+      # scheduled/manual run the diagnostic runs after a failed five-run gate,
+      # but only when both prerequisites succeeded.
       - name: Cold-start deadline diagnostic (high volume, non-gating)
         id: native-diagnostic
         if: >-
           !cancelled() && runner.os == 'Windows' &&
           steps.windows-package-dir.outcome == 'success' &&
-          steps.native-helper-build.outcome == 'success'
+          steps.native-helper-build.outcome == 'success' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         continue-on-error: true
         timeout-minutes: 150
         env:
@@ -189,7 +208,13 @@ jobs:
       # sixty-run evidence survives a failed gate instead of being left on the
       # runner.
       - name: Upload cold-start diagnostic evidence
-        if: always() && runner.os == 'Windows'
+        # Schedule/manual only, matching the diagnostic step: on pull_request/push
+        # no diagnostic ran, so there is nothing to upload. always() keeps the
+        # upload running on scheduled/manual executions even when the diagnostic
+        # itself failed (its continue-on-error outcome must not hide its evidence).
+        if: >-
+          always() && runner.os == 'Windows' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-artifact@v4
         with:
           name: apex-packaged-native-diagnostic-evidence
@@ -237,7 +262,10 @@ jobs:
           # verdict step below is the single place that decides the job's outcome.
           exit 0
       - name: Record the cold-start diagnostic verdict
-        if: always() && runner.os == 'Windows'
+        # Schedule/manual only, matching the diagnostic step it reports on.
+        if: >-
+          always() && runner.os == 'Windows' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         shell: bash
         env:
           GATE_OUTCOME: ${{ steps.native-coexistence-gate.outcome }}
