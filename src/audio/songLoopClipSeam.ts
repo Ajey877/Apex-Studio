@@ -85,6 +85,14 @@ export interface SongLoopClipInstance {
   readonly naturalEndAudioTime: number;
   readonly effectivePlaybackRate: number;
   readonly clipGainNode: GainNode;
+  /**
+   * Phase 17: dedicated per-instance clip-gain stage after the fade envelope
+   * (`10^(gainDb/20)`), kept separate from `clipGainNode` so the shared
+   * fade/seam scheduling on that param is never rewritten by a gain edit.
+   * Present on live instances even at unity (so an edit can ramp an
+   * already-scheduled clip); may be null on offline-only instances.
+   */
+  readonly clipLevelGainNode: GainNode | null;
   readonly seamGainNode: GainNode | null;
   readonly clipTrimGainNode: GainNode | null;
   readonly originWrapId: number | null;

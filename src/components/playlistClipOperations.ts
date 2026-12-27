@@ -1,6 +1,7 @@
 import { interpolateCurve } from '../audio/automation/curve';
 import { stepsPerBar, LEGACY_TIME_SIGNATURE, resolveProjectTimeSignature, type TimeSignature } from '../music/musicalTime';
 import type { Channel, Pattern, PlaylistClip, PlaylistTrack, AutomationPoint } from '../types/daw';
+import { CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB, normalizeClipGainDb } from '../audio/clipGain';
 
 export const STEPS_PER_BAR = stepsPerBar(LEGACY_TIME_SIGNATURE);
 export const DEFAULT_GRID_BARS = 0.25;
@@ -153,6 +154,12 @@ export function validatePlaylistClip(clip: PlaylistClip, bounds: PlaylistBounds 
   if (clip.offsetSteps !== undefined && (!finite(clip.offsetSteps) || clip.offsetSteps < 0)) errors.push('offsetSteps must be finite and non-negative');
   if (clip.fadeInBars !== undefined && (!finite(clip.fadeInBars) || clip.fadeInBars < 0)) errors.push('fadeInBars must be non-negative');
   if (clip.fadeOutBars !== undefined && (!finite(clip.fadeOutBars) || clip.fadeOutBars < 0)) errors.push('fadeOutBars must be non-negative');
+  // Phase 17: gain is audio-clip-only and must already be inside the approved
+  // range at the operations boundary (the persistence boundary in
+  // normalizeProjectState clamps hand-edited values before operations run).
+  if (clip.type === 'audio' && clip.gainDb !== undefined && (!finite(clip.gainDb) || clip.gainDb < CLIP_GAIN_MIN_DB || clip.gainDb > CLIP_GAIN_MAX_DB)) {
+    errors.push(`gainDb must be finite and between ${CLIP_GAIN_MIN_DB} and ${CLIP_GAIN_MAX_DB}`);
+  }
   if (finite(clip.lengthBars) && clip.lengthBars > 0) {
     if (clip.fadeInBars !== undefined && clip.fadeInBars > clip.lengthBars / 2) errors.push('fadeInBars exceeds half the clip length');
     if (clip.fadeOutBars !== undefined && clip.fadeOutBars > clip.lengthBars / 2) errors.push('fadeOutBars exceeds half the clip length');
@@ -728,6 +735,28 @@ export function setPlaylistClipPattern(
   if (!patterns.some(pattern => pattern.id === patternId)) throw new Error(`Pattern not found: ${patternId}`);
   if (target.patternId === patternId) return clips;
   return clips.map(clip => (clip.id === clipId ? { ...cloneClip(clip), patternId } : clip));
+}
+
+/**
+ * Phase 17 — sets one audio clip's non-destructive gain (dB). The value is
+ * resolved through the single `normalizeClipGainDb` contract (invalid →
+ * 0 dB, clamped to −60…+12, rounded to 0.1 dB), so the inspector can pass raw
+ * slider input straight in. Only the addressed audio clip changes: sibling
+ * clips, pattern clips, and the shared audio asset are untouched. Setting the
+ * gain a clip already has returns the original array, so no-op edits never
+ * reach history.
+ */
+export function setPlaylistClipGainDb(
+  clips: PlaylistClip[],
+  clipId: string,
+  gainDb: unknown
+): PlaylistClip[] {
+  const target = clips.find(clip => clip.id === clipId);
+  if (!target) throw new Error(`Clip not found: ${clipId}`);
+  if (target.type !== 'audio') throw new Error('Only audio clips have a clip gain');
+  const normalized = normalizeClipGainDb(gainDb);
+  if (normalizeClipGainDb(target.gainDb) === normalized) return clips;
+  return clips.map(clip => (clip.id === clipId ? { ...cloneClip(clip), gainDb: normalized } : clip));
 }
 
 export type PlaylistKeyboardAction = 'delete' | 'duplicate' | 'escape' | 'none';

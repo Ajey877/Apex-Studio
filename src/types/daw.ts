@@ -590,6 +590,16 @@ export interface PlaylistClip {
   fadeInBars?: number; // 0 to 1 bar
   fadeOutBars?: number; // 0 to 1 bar
   warpMode?: WarpMode; // Beats, Tones, Texture, Complex Pro
+  /**
+   * Phase 17: non-destructive per-audio-clip gain in decibels (−60…+12,
+   * default/unity 0). Audio clips only — absent means 0 dB, so pre-Phase-17
+   * projects play exactly as before. The engine applies `10^(gainDb/20)` on a
+   * dedicated per-instance gain stage after the clip fade envelope
+   * (`scheduleClipSource`); pattern/automation clips never read it. The
+   * underlying sample asset is never modified. See `src/audio/clipGain.ts`
+   * for the single clamp/round/convert contract.
+   */
+  gainDb?: number;
   // Phase 79: spatialAudio was persisted on clips but no DSP consumer, no
   // UI editor, no playback code ever read it. Removed from the type;
   // normalizeProjectState strips it from legacy documents on load so old
