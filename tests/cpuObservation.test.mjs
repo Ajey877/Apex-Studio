@@ -147,6 +147,13 @@ test('a failure with no surviving row is still attributed to its repetition', as
 });
 
 test('cycle readings are classified without ever becoming milliseconds', () => {
+  // Detailed instrumentation off is its own state, checked first: the cycle
+  // clock was never consulted, so the block is not "clock unavailable".
+  assert.equal(cycleReadingState({ helperDetailedTimingsEnabled: false,
+    helperCycleSupported: false, helperInstanceProcessCycles: -1 }),
+    'detailedTimingsDisabled');
+  assert.equal(cycleReadingState({ helperDetailedTimingsEnabled: true,
+    helperCycleSupported: true, helperInstanceProcessCycles: 48151623 }), 'positiveCycles');
   assert.equal(cycleReadingState({ helperCycleSupported: false, helperInstanceProcessCycles: -1 }),
     'cycleClockUnavailable');
   assert.equal(cycleReadingState({ helperCycleSupported: true }), 'cycleFieldNull');
@@ -174,15 +181,44 @@ test('the cycle summary counts states, maxima and overhead honestly', () => {
   assert.equal(summary.cycleFieldNull, 1);
   assert.equal(summary.maxInstanceCycles, 99000000);
   assert.equal(summary.maxHostPrepareCycles, 91000000);
+  // Blocks from a helper that never reports the opt-in flag (this fixture)
+  // are counted as unknown, never silently assumed enabled or disabled.
+  assert.equal(summary.detailedTimingsEnabledBlocks, 0);
+  assert.equal(summary.detailedTimingsDisabledBlocks, 0);
+  assert.equal(summary.detailedTimingsUnknownBlocks, 5);
+  assert.equal(summary.detailedTimingsDisabled, 0);
   assert.equal(summary.cycleReadOverheadNs, 42);
   assert.equal(summary.runsCounted, 60);
   assert.match(summary.interpretation, /never converted to milliseconds/);
   assert.match(summary.usageLimit, /Must not by itself select/);
 });
 
+test('detailed-disabled blocks are counted as disabled, not clock-unavailable', () => {
+  // The opt-in proof in aggregate form: an ordinary/five-run session counts
+  // every block disabled (positiveCycles stays zero because no cycle read
+  // was ever attempted), while a diagnostic session counts them enabled.
+  const disabled = summarizeCycleObservations([
+    { helperDetailedTimingsEnabled: false, helperCycleSupported: false, helperInstanceProcessCycles: -1 },
+    { helperDetailedTimingsEnabled: false, helperCycleSupported: false, helperInstanceProcessCycles: -1 },
+  ]);
+  assert.equal(disabled.detailedTimingsDisabledBlocks, 2);
+  assert.equal(disabled.detailedTimingsEnabledBlocks, 0);
+  assert.equal(disabled.detailedTimingsDisabled, 2);
+  assert.equal(disabled.cycleClockUnavailable, 0,
+    'disabled-by-choice must not be reported as a failed cycle clock');
+  assert.equal(disabled.positiveCycles, 0);
+  const enabled = summarizeCycleObservations([
+    { helperDetailedTimingsEnabled: true, helperCycleSupported: true, helperInstanceProcessCycles: 777 },
+  ]);
+  assert.equal(enabled.detailedTimingsEnabledBlocks, 1);
+  assert.equal(enabled.positiveCycles, 1);
+});
+
 test('cold-stage maxima are per-sequence and ignore unmeasured values', () => {
   const block = (sequence, decodeMs, decodeCycles) => ({
     sequence,
+    helperStageRequestPrepMs: decodeMs / 10, helperStageRequestPrepCpuMs: decodeMs / 20,
+    helperStageRequestPrepCycles: decodeCycles / 10,
     helperStageDecodeMs: decodeMs, helperStageDecodeCpuMs: decodeMs / 2,
     helperStageDecodeCycles: decodeCycles,
     helperStagePendingParamsMs: 0.5, helperStagePendingParamsCpuMs: 0.5,
@@ -198,10 +234,15 @@ test('cold-stage maxima are per-sequence and ignore unmeasured values', () => {
   const seq2 = maxima.find(entry => entry.seq === 2);
   assert.equal(seq2.decodeMs, 15.1);
   assert.equal(seq2.decodeCycles, 300000);
+  assert.equal(seq2.requestPrepMs, 1.51,
+    'request preparation maxima are tracked separately from decode');
+  assert.equal(seq2.requestPrepCycles, 30000);
   assert.equal(seq2.pendingParamsCycles, 1234);
   assert.equal(seq2.clearOutputsMs, null,
     'a stage nobody measured reports null, not a fabricated zero maximum');
-  assert.equal(PREPARE_STAGE_FIELDS.length, 6);
+  assert.equal(PREPARE_STAGE_FIELDS.length, 7);
+  assert.equal(PREPARE_STAGE_FIELDS[0].key, 'requestPrep',
+    'request preparation executes first in Instance::process()');
   assert.deepEqual(summarizeColdStageMaxima([]), []);
   assert.deepEqual(summarizeColdStageMaxima([block(7, 1, 1)]), []);
 });

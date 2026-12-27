@@ -397,27 +397,33 @@ interface NativeProcessRecord {
   helperCpuClockTickObserved?: boolean | null;
   helperCpuClockObservedStepMs?: number | null;
   // Raw per-thread CPU cycles (QueryThreadCycleTime) for the four spans and
-  // the six preparation substages, each substage on wall/CPU-ms/cycles too.
+  // the seven preparation substages, each substage on wall/CPU-ms/cycles too.
   // Cycles are counts and are NEVER converted to milliseconds here. -1/null
-  // means not measured (older helper, or the cycle clock failed mid-block);
-  // helperCycleSupported false says the clock itself was unavailable.
+  // means not measured (older helper, the cycle clock failed mid-block, or
+  // detailed instrumentation was not opted into for this block);
+  // helperCycleSupported false says the clock itself was unavailable, and
+  // helperDetailedTimingsEnabled false says measurement was off by choice.
   helperCycleSupported?: boolean | null;
+  helperDetailedTimingsEnabled?: boolean | null;
   helperInstanceProcessCycles?: number | null;
   helperHostPrepareCycles?: number | null;
   helperPluginCallbackCycles?: number | null;
   helperHostCollectCycles?: number | null;
+  helperStageRequestPrepMs?: number | null;
   helperStageDecodeMs?: number | null;
   helperStagePendingParamsMs?: number | null;
   helperStageApplyParamsMs?: number | null;
   helperStageContractChecksMs?: number | null;
   helperStageClearOutputsMs?: number | null;
   helperStageContextCopyMs?: number | null;
+  helperStageRequestPrepCpuMs?: number | null;
   helperStageDecodeCpuMs?: number | null;
   helperStagePendingParamsCpuMs?: number | null;
   helperStageApplyParamsCpuMs?: number | null;
   helperStageContractChecksCpuMs?: number | null;
   helperStageClearOutputsCpuMs?: number | null;
   helperStageContextCopyCpuMs?: number | null;
+  helperStageRequestPrepCycles?: number | null;
   helperStageDecodeCycles?: number | null;
   helperStagePendingParamsCycles?: number | null;
   helperStageApplyParamsCycles?: number | null;
@@ -652,28 +658,36 @@ export async function measureNativeVst3MonitoringCoexistence(engine: typeof audi
       helperCpuClockTickObserved: typeof record.helperCpuClockTickObserved === 'boolean'
         ? record.helperCpuClockTickObserved : null,
       helperCpuClockObservedStepMs: num(record.helperCpuClockObservedStepMs),
-      // Raw thread cycles and preparation substages, verbatim. The six stage
-      // wall times partition helperHostPrepareMs (helperPrepareStageSumMs is
-      // their sum, carried for a direct check); cycles stay counts - there is
-      // deliberately no cycles-to-ms arithmetic anywhere in this decomposition.
+      // Raw thread cycles and preparation substages, verbatim. The seven
+      // stage wall times partition helperHostPrepareMs (helperPrepareStageSumMs
+      // is their measured sum, carried for a direct check; a not-applicable
+      // stage such as instrument/flush decode stays null and is excluded);
+      // cycles stay counts - there is deliberately no cycles-to-ms arithmetic
+      // anywhere in this decomposition. helperDetailedTimingsEnabled proves
+      // whether substage/cycle detail was opted into for this block at all.
       helperCycleSupported: typeof record.helperCycleSupported === 'boolean'
         ? record.helperCycleSupported : null,
+      helperDetailedTimingsEnabled: typeof record.helperDetailedTimingsEnabled === 'boolean'
+        ? record.helperDetailedTimingsEnabled : null,
       helperInstanceProcessCycles: num(record.helperInstanceProcessCycles),
       helperHostPrepareCycles: num(record.helperHostPrepareCycles),
       helperPluginCallbackCycles: num(record.helperPluginCallbackCycles),
       helperHostCollectCycles: num(record.helperHostCollectCycles),
+      helperStageRequestPrepMs: num(record.helperStageRequestPrepMs),
       helperStageDecodeMs: num(record.helperStageDecodeMs),
       helperStagePendingParamsMs: num(record.helperStagePendingParamsMs),
       helperStageApplyParamsMs: num(record.helperStageApplyParamsMs),
       helperStageContractChecksMs: num(record.helperStageContractChecksMs),
       helperStageClearOutputsMs: num(record.helperStageClearOutputsMs),
       helperStageContextCopyMs: num(record.helperStageContextCopyMs),
+      helperStageRequestPrepCpuMs: num(record.helperStageRequestPrepCpuMs),
       helperStageDecodeCpuMs: num(record.helperStageDecodeCpuMs),
       helperStagePendingParamsCpuMs: num(record.helperStagePendingParamsCpuMs),
       helperStageApplyParamsCpuMs: num(record.helperStageApplyParamsCpuMs),
       helperStageContractChecksCpuMs: num(record.helperStageContractChecksCpuMs),
       helperStageClearOutputsCpuMs: num(record.helperStageClearOutputsCpuMs),
       helperStageContextCopyCpuMs: num(record.helperStageContextCopyCpuMs),
+      helperStageRequestPrepCycles: num(record.helperStageRequestPrepCycles),
       helperStageDecodeCycles: num(record.helperStageDecodeCycles),
       helperStagePendingParamsCycles: num(record.helperStagePendingParamsCycles),
       helperStageApplyParamsCycles: num(record.helperStageApplyParamsCycles),

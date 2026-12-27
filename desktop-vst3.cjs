@@ -202,7 +202,17 @@ function registerVst3({ app, ipcMain, dialog, getWindow }) {
     const executable = app.isPackaged
       ? path.join(process.resourcesPath, 'vst3', 'apex-vst3-host.exe')
       : path.join(__dirname, 'build/native-vst3/bin', process.platform === 'win32' ? 'Release/apex-vst3-host.exe' : 'apex-vst3-host');
-    const service = new Vst3Service(executable, roots);
+    // Detailed VST3 timing instrumentation (preparation substages + thread
+    // cycles) is opt-in for diagnostic sessions only. Scope, verified end to
+    // end: the nightly/manual workflow step sets APEX_VST3_DETAILED_TIMINGS=1,
+    // the packaged acceptance script passes it explicitly ('1'/'0') into this
+    // app's launch environment, and only here is it read - into the service,
+    // which forwards it to session clients, which send it per process
+    // request. Ordinary launches (and the five-run PR acceptance) never set
+    // it, so ordinary audio processing pays nothing for it.
+    const service = new Vst3Service(executable, roots, {
+      detailedTimings: process.env.APEX_VST3_DETAILED_TIMINGS === '1',
+    });
     return { service, preferences, roots, createLiveAudioPortSession };
   })();
   const isTrustedUrl = value => {
@@ -420,26 +430,30 @@ function registerVst3({ app, ipcMain, dialog, getWindow }) {
         // advance measured at startup, not the clock's exact resolution.
         helperCpuClockTickObserved: helper.helperCpuClockTickObserved ?? null,
         helperCpuClockObservedStepMs: helper.helperCpuClockObservedStepMs ?? null,
-        // Raw per-thread CPU cycles and the six preparation substages, copied
+        // Raw per-thread CPU cycles and the seven preparation substages, copied
         // verbatim. Cycles are counts, never converted to ms. -1/null means
         // the helper did not report them (older helper, or cycle clock failed).
         helperCycleSupported: helper.helperCycleSupported ?? null,
+        helperDetailedTimingsEnabled: helper.helperDetailedTimingsEnabled ?? null,
         helperInstanceProcessCycles: helper.helperInstanceProcessCycles ?? null,
         helperHostPrepareCycles: helper.helperHostPrepareCycles ?? null,
         helperPluginCallbackCycles: helper.helperPluginCallbackCycles ?? null,
         helperHostCollectCycles: helper.helperHostCollectCycles ?? null,
+        helperStageRequestPrepMs: helper.helperStageRequestPrepMs ?? null,
         helperStageDecodeMs: helper.helperStageDecodeMs ?? null,
         helperStagePendingParamsMs: helper.helperStagePendingParamsMs ?? null,
         helperStageApplyParamsMs: helper.helperStageApplyParamsMs ?? null,
         helperStageContractChecksMs: helper.helperStageContractChecksMs ?? null,
         helperStageClearOutputsMs: helper.helperStageClearOutputsMs ?? null,
         helperStageContextCopyMs: helper.helperStageContextCopyMs ?? null,
+        helperStageRequestPrepCpuMs: helper.helperStageRequestPrepCpuMs ?? null,
         helperStageDecodeCpuMs: helper.helperStageDecodeCpuMs ?? null,
         helperStagePendingParamsCpuMs: helper.helperStagePendingParamsCpuMs ?? null,
         helperStageApplyParamsCpuMs: helper.helperStageApplyParamsCpuMs ?? null,
         helperStageContractChecksCpuMs: helper.helperStageContractChecksCpuMs ?? null,
         helperStageClearOutputsCpuMs: helper.helperStageClearOutputsCpuMs ?? null,
         helperStageContextCopyCpuMs: helper.helperStageContextCopyCpuMs ?? null,
+        helperStageRequestPrepCycles: helper.helperStageRequestPrepCycles ?? null,
         helperStageDecodeCycles: helper.helperStageDecodeCycles ?? null,
         helperStagePendingParamsCycles: helper.helperStagePendingParamsCycles ?? null,
         helperStageApplyParamsCycles: helper.helperStageApplyParamsCycles ?? null,
@@ -492,22 +506,26 @@ function registerVst3({ app, ipcMain, dialog, getWindow }) {
         // Same substage/cycle fields as the success record, whatever the helper
         // managed to measure before failing; null where it never got there.
         helperCycleSupported: helper.helperCycleSupported ?? null,
+        helperDetailedTimingsEnabled: helper.helperDetailedTimingsEnabled ?? null,
         helperInstanceProcessCycles: helper.helperInstanceProcessCycles ?? null,
         helperHostPrepareCycles: helper.helperHostPrepareCycles ?? null,
         helperPluginCallbackCycles: helper.helperPluginCallbackCycles ?? null,
         helperHostCollectCycles: helper.helperHostCollectCycles ?? null,
+        helperStageRequestPrepMs: helper.helperStageRequestPrepMs ?? null,
         helperStageDecodeMs: helper.helperStageDecodeMs ?? null,
         helperStagePendingParamsMs: helper.helperStagePendingParamsMs ?? null,
         helperStageApplyParamsMs: helper.helperStageApplyParamsMs ?? null,
         helperStageContractChecksMs: helper.helperStageContractChecksMs ?? null,
         helperStageClearOutputsMs: helper.helperStageClearOutputsMs ?? null,
         helperStageContextCopyMs: helper.helperStageContextCopyMs ?? null,
+        helperStageRequestPrepCpuMs: helper.helperStageRequestPrepCpuMs ?? null,
         helperStageDecodeCpuMs: helper.helperStageDecodeCpuMs ?? null,
         helperStagePendingParamsCpuMs: helper.helperStagePendingParamsCpuMs ?? null,
         helperStageApplyParamsCpuMs: helper.helperStageApplyParamsCpuMs ?? null,
         helperStageContractChecksCpuMs: helper.helperStageContractChecksCpuMs ?? null,
         helperStageClearOutputsCpuMs: helper.helperStageClearOutputsCpuMs ?? null,
         helperStageContextCopyCpuMs: helper.helperStageContextCopyCpuMs ?? null,
+        helperStageRequestPrepCycles: helper.helperStageRequestPrepCycles ?? null,
         helperStageDecodeCycles: helper.helperStageDecodeCycles ?? null,
         helperStagePendingParamsCycles: helper.helperStagePendingParamsCycles ?? null,
         helperStageApplyParamsCycles: helper.helperStageApplyParamsCycles ?? null,

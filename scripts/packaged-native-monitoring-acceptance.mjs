@@ -224,6 +224,13 @@ async function runOnce(runIndex, collector) {
     // Real native processing timings, without the built-in smoke entry's app.exit().
     APEX_SMOKE_TIMING_ONLY: '1',
     APEX_VST3_SMOKE_PLUGIN: mdaFixture,
+    // Detailed substage/cycle instrumentation, scoped explicitly rather than
+    // inherited by accident: '1' only when this script's own environment
+    // opted in (the nightly/manual workflow diagnostic step), '0' otherwise
+    // (ordinary launches and the five-run PR gate). The desktop main process
+    // reads exactly this variable; the helper additionally reports per block
+    // (helperDetailedTimingsEnabled) whether detail was actually measured.
+    APEX_VST3_DETAILED_TIMINGS: process.env.APEX_VST3_DETAILED_TIMINGS === '1' ? '1' : '0',
   };
   const args = ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
     `--use-file-for-fake-audio-capture=${fixture}`, '--autoplay-policy=no-user-gesture-required'];
@@ -897,12 +904,16 @@ if (process.env.GITHUB_ACTIONS) {
     // be read as below-resolution. It is not the clock's exact resolution.
     tick: block.helperCpuClockTickObserved ?? null, step: r2(block.helperCpuClockObservedStepMs),
     // Preparation substages partitioning prep, in execution order
-    // (decode, pendingParams, applyParams, contractChecks, clearOutputs,
-    // contextCopy): stg = wall ms per stage (sums to stgSum ~= prep), stgCyc =
-    // raw thread cycles per stage, cyc = raw cycles for inst/prep/cb/coll.
-    // Cycles are counts, never milliseconds, and are never added to the *Ms
-    // fields. cycOk false means the cycle clock was unavailable/failed and
-    // every cycle value here is the -1 "not measured" sentinel.
+    // (requestPrep, decode, pendingParams, applyParams, contractChecks,
+    // clearOutputs, contextCopy): stg = wall ms per stage (sums to
+    // stgSum ~= prep), stgCyc = raw thread cycles per stage, cyc = raw
+    // cycles for inst/prep/cb/coll. Cycles are counts, never milliseconds,
+    // and are never added to the *Ms fields. cycOk false means the cycle
+    // clock was unavailable/failed and every cycle value here is the -1
+    // "not measured" sentinel. det proves whether this block opted into
+    // detailed instrumentation at all: false (ordinary processing, five-run
+    // gate) means stg/stgCyc/cyc are unmeasured by choice, not by failure.
+    det: block.helperDetailedTimingsEnabled ?? null,
     stg: PREPARE_STAGE_FIELDS.map(stage => r2(block[stage.ms])),
     stgCyc: PREPARE_STAGE_FIELDS.map(stage => block[stage.cycles] ?? null),
     cyc: [block.helperInstanceProcessCycles ?? null, block.helperHostPrepareCycles ?? null,

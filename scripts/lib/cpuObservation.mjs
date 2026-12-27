@@ -52,12 +52,16 @@ export function cpuReadingState(block) {
 }
 
 /**
- * The six preparation substages partitioning `helperHostPrepareMs`, in
+ * The seven preparation substages partitioning `helperHostPrepareMs`, in
  * execution order, with the decompose-record field each one travels under.
  * Shared by the compact annotation formatter and the per-sequence maxima so
- * the two can never disagree about which field is which stage.
+ * the two can never disagree about which field is which stage. requestPrep
+ * (validation/event preparation) is first and distinct from decode (only
+ * the base64 decode + allocation); a stage that does not apply to a block
+ * (decode for instruments/flushes) travels as null/-1 and never wins a max.
  */
 export const PREPARE_STAGE_FIELDS = [
+  { key: 'requestPrep', ms: 'helperStageRequestPrepMs', cpuMs: 'helperStageRequestPrepCpuMs', cycles: 'helperStageRequestPrepCycles' },
   { key: 'decode', ms: 'helperStageDecodeMs', cpuMs: 'helperStageDecodeCpuMs', cycles: 'helperStageDecodeCycles' },
   { key: 'pendingParams', ms: 'helperStagePendingParamsMs', cpuMs: 'helperStagePendingParamsCpuMs', cycles: 'helperStagePendingParamsCycles' },
   { key: 'applyParams', ms: 'helperStageApplyParamsMs', cpuMs: 'helperStageApplyParamsCpuMs', cycles: 'helperStageApplyParamsCycles' },
@@ -78,9 +82,17 @@ export const CYCLE_OBSERVATION_USAGE_LIMIT =
   'Diagnostic classification only. Must not by itself select a scheduling or '
   + 'processing change; pair with the substage wall/CPU-ms decomposition.';
 
-/** Classifies one block's raw cycle reading. Mirrors cpuReadingState's honesty rules. */
+/**
+ * Classifies one block's raw cycle reading. Mirrors cpuReadingState's honesty
+ * rules. Checked first: detailed instrumentation disabled for the block
+ * (helperDetailedTimingsEnabled === false, the ordinary-processing default)
+ * is its own state - the cycle clock was never consulted, so the block must
+ * not be counted as clock-unavailable. Older helpers that never report the
+ * flag keep the previous classification.
+ */
 export function cycleReadingState(block) {
   const b = block ?? {};
+  if (b.helperDetailedTimingsEnabled === false) return 'detailedTimingsDisabled';
   if (b.helperCycleSupported === false) return 'cycleClockUnavailable';
   if (typeof b.helperInstanceProcessCycles !== 'number' || b.helperInstanceProcessCycles < 0) {
     return 'cycleFieldNull';
@@ -99,12 +111,23 @@ export function summarizeCycleObservations(blocks, options = {}) {
   const rows = Array.isArray(blocks) ? blocks.filter(Boolean) : [];
   const counts = {
     cycleClockUnavailable: 0, cycleFieldNull: 0, zeroCycles: 0, positiveCycles: 0,
+    detailedTimingsDisabled: 0,
   };
+  // Per-session proof of the opt-in: how many blocks actually ran with
+  // detailed instrumentation enabled, disabled, or an older helper that
+  // never reported the flag. A nightly diagnostic must show enabled ==
+  // blocksExamined; an ordinary/five-run session must show disabled == all.
+  let detailedTimingsEnabledBlocks = 0;
+  let detailedTimingsDisabledBlocks = 0;
+  let detailedTimingsUnknownBlocks = 0;
   let maxInstanceCycles = null;
   let maxHostPrepareCycles = null;
   let cycleReadOverheadNs = null;
   for (const block of rows) {
     counts[cycleReadingState(block)] += 1;
+    if (block.helperDetailedTimingsEnabled === true) detailedTimingsEnabledBlocks += 1;
+    else if (block.helperDetailedTimingsEnabled === false) detailedTimingsDisabledBlocks += 1;
+    else detailedTimingsUnknownBlocks += 1;
     const inst = block.helperInstanceProcessCycles;
     if (typeof inst === 'number' && inst >= 0 && (maxInstanceCycles === null || inst > maxInstanceCycles)) {
       maxInstanceCycles = inst;
@@ -121,6 +144,9 @@ export function summarizeCycleObservations(blocks, options = {}) {
   return {
     runsCounted: typeof options.runsCounted === 'number' ? options.runsCounted : null,
     blocksExamined: rows.length,
+    detailedTimingsEnabledBlocks,
+    detailedTimingsDisabledBlocks,
+    detailedTimingsUnknownBlocks,
     ...counts,
     maxInstanceCycles,
     maxHostPrepareCycles,
@@ -131,7 +157,7 @@ export function summarizeCycleObservations(blocks, options = {}) {
 }
 
 /**
- * Per-sequence maxima of the six preparation substages over every cold block
+ * Per-sequence maxima of the seven preparation substages over every cold block
  * examined, restricted to the cold window (sequences 0..3 by default, the
  * window the miss classification uses). This is the distribution the
  * cold-start question is actually about: whether a substage's wall time

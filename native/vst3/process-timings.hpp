@@ -46,13 +46,26 @@
 // evidence consistent with executed work. Either reading covers this thread
 // only, exactly like *CpuMs.
 //
-// HOST PREPARATION IS ALSO SPLIT: hostPrepareMs is partitioned into six
-// consecutive substages (decode, pending-parameter queueing, parameter
-// application, restart/latency contract checks, output clearing, and
-// ProcessContext/input copying), each measured on all three clocks. The
+// HOST PREPARATION IS ALSO SPLIT: hostPrepareMs is partitioned into seven
+// consecutive substages (request validation/event preparation, actual base64
+// audio decode + input-buffer allocation, pending-parameter queueing,
+// parameter application, restart/latency contract checks, output clearing,
+// and ProcessContext/input copying), each measured on all three clocks. The
 // substages sum to hostPrepareMs by construction and must never be added to
 // it; `prepareStageSumMs` carries that sum so evidence can check the partition
-// against the aggregate directly.
+// against the aggregate directly. A substage that does not apply to a block
+// (audio decode for an instrument or a zero-frame flush) is reported as not
+// applicable (-1 via markStageNotApplicable), never as a measured zero, and
+// is excluded from that sum.
+//
+// DETAILED MEASUREMENT IS OPT-IN: the third clock (cycles) and the substage
+// marks cost extra clock reads on every block, so they run only when the
+// caller explicitly enables them (TimingClocks::detailedEnabled, set by the
+// host from the per-request `detailedTimings` opt-in). Ordinary processing
+// measures only the coarse wall/CPU spans that predate this instrumentation
+// and costs nothing extra; `detailedTimingsEnabled` in every report says
+// which mode produced it, so evidence can prove a diagnostic session really
+// enabled the detail and an ordinary session really did not.
 //
 // Both clocks are monotonic. Wall uses steady_clock; CPU uses the OS per-thread
 // CPU clock. Epoch stamps live only in host.cpp, where a value is compared with
@@ -107,22 +120,31 @@ struct ProcessTimings {
   int64_t pluginCallbackCycles = -1;
   int64_t hostCollectCycles = -1;
   bool cycleTimingSupported = false;
-  // Six consecutive substages partitioning hostPrepareMs, each on all three
+  // Whether this block was measured with detailed instrumentation enabled
+  // (substage marks + cycle reads). False is the ordinary-processing default:
+  // cycle/stage fields then stay -1 (unmeasured), which is distinct from
+  // "clock unavailable" (enabled true with cycleTimingSupported false).
+  bool detailedTimingsEnabled = false;
+  // Seven consecutive substages partitioning hostPrepareMs, each on all three
   // clocks. Wall *Ms, thread-CPU *CpuMs, raw *Cycles. -1 means not measured
-  // (stage not reached, or that clock unavailable). The substages sum to
-  // hostPrepareMs when all six were marked; they are never additional time.
-  double stageDecodeMs = -1;          // entry: base64 decode + input buffer alloc
+  // (detailed instrumentation disabled, stage not reached/applicable, or that
+  // clock unavailable). The substages sum to hostPrepareMs when every
+  // applicable stage was marked; they are never additional time.
+  double stageRequestPrepMs = -1;     // entry: request validation + event preparation
+  double stageDecodeMs = -1;          // base64 decode + input buffer alloc ONLY
   double stagePendingParamsMs = -1;   // saved-parameter queue construction
   double stageApplyParamsMs = -1;     // parameter application/validation
   double stageContractChecksMs = -1;  // restart-flag + ProcessData contract checks
   double stageClearOutputsMs = -1;    // output-buffer clearing
   double stageContextCopyMs = -1;     // ProcessContext setup + input-buffer copy
+  double stageRequestPrepCpuMs = -1;
   double stageDecodeCpuMs = -1;
   double stagePendingParamsCpuMs = -1;
   double stageApplyParamsCpuMs = -1;
   double stageContractChecksCpuMs = -1;
   double stageClearOutputsCpuMs = -1;
   double stageContextCopyCpuMs = -1;
+  int64_t stageRequestPrepCycles = -1;
   int64_t stageDecodeCycles = -1;
   int64_t stagePendingParamsCycles = -1;
   int64_t stageApplyParamsCycles = -1;
@@ -234,6 +256,14 @@ struct TimingClocks {
   // unavailable/failed. A failed read anywhere in a block invalidates that
   // block's cycle fields (they stay -1); wall and CPU-ms spans are unaffected.
   bool (*cycles)(uint64_t& out) = &threadCycleCount;
+  // Explicit opt-in for the detailed measurements (substage marks and every
+  // cycle-clock read). Default false: a recorder constructed without it
+  // measures only the coarse wall/CPU spans and never touches the cycle
+  // clock, so ordinary audio processing pays nothing for diagnostics it did
+  // not ask for. The production caller (host.cpp) sets this from the
+  // per-request `detailedTimings` field, which the client sends only for
+  // explicitly enabled diagnostic sessions; tests set it directly.
+  bool detailedEnabled = false;
   // Measured once by the helper at startup, off the audio path, and passed in.
   // The recorder must never measure it itself: doing so would put a busy-wait
   // inside Instance::process(), which is the very path under measurement.
@@ -263,12 +293,17 @@ inline double measureCycleReadOverheadNs(int iterations = 1000, TimingClocks clo
   return (endMs - startMs) * 1000000.0 / static_cast<double>(iterations);
 }
 
-// The six consecutive host-preparation substages, in the order Instance::
+// The seven consecutive host-preparation substages, in the order Instance::
 // process() executes them. markStage() is called at the END of each one; the
-// stage spans entry->Decode->PendingParams->...->ContextCopy, so together they
-// partition hostPrepareMs with no gaps and no overlaps.
+// stage spans entry->RequestPrep->Decode->PendingParams->...->ContextCopy, so
+// together they partition hostPrepareMs with no gaps and no overlaps.
+// RequestPrep and Decode are deliberately separate intervals: RequestPrep is
+// request validation and (for instruments) MIDI event preparation, Decode is
+// only the base64 audio decode + input-buffer allocation call. Conflating
+// them once made the first interval wear the second one's name.
 enum class PrepareStage {
-  Decode = 0,        // base64 input decode and buffer allocation
+  RequestPrep = 0,   // request validation and event preparation
+  Decode,            // base64 input decode and buffer allocation ONLY
   PendingParams,     // saved-parameter queue construction
   ApplyParams,       // parameter application and validation
   ContractChecks,    // restart-flag and ProcessData contract checks
@@ -277,9 +312,11 @@ enum class PrepareStage {
   Count,
 };
 
-// Records all three clocks for the three aggregate sub-spans AND the six
+// Records the wall/CPU clocks for the three aggregate sub-spans always, and
+// - only when TimingClocks::detailedEnabled - the cycle clock plus the seven
 // preparation substages. Constructed at method entry; markStage() closes each
-// preparation substage; the two markCallback* calls bracket the plug-in
+// preparation substage; markStageNotApplicable() closes one that does not
+// apply to this block; the two markCallback* calls bracket the plug-in
 // callback; finish() writes the result.
 //
 // A null `out` is supported, so callers that do not want timings pass nullptr.
@@ -287,6 +324,7 @@ class ProcessSpanRecorder {
  public:
   explicit ProcessSpanRecorder(ProcessTimings* out, TimingClocks clocks = {})
       : out_(out), wall_(clocks.wall), cpu_(clocks.cpu), cycles_(clocks.cycles),
+        detailedEnabled_(clocks.detailedEnabled),
         cpuStepMs_(clocks.cpuStepMs), cycleReadOverheadNs_(clocks.cycleReadOverheadNs),
         startMs_(clocks.wall()), startCpuMs_(clocks.cpu()) {
     startCyclesOk_ = readCycles(startCycles_);
@@ -303,22 +341,41 @@ class ProcessSpanRecorder {
   // start - one read per mark, so the substages partition hostPrepareMs
   // exactly rather than approximately.
   void markStage(PrepareStage stage) {
+    // Detailed instrumentation off: not one extra clock read. The coarse
+    // spans are still bracketed by the constructor/markCallback*/finish
+    // wall+CPU reads, exactly as before this instrumentation existed.
+    if (!detailedEnabled_) return;
     const int index = static_cast<int>(stage);
     if (index < 0 || index >= static_cast<int>(PrepareStage::Count)) return;
-    const double nowMs = wall_();
-    const double nowCpuMs = cpu_();
-    uint64_t nowCycles = 0;
-    const bool nowCyclesOk = readCycles(nowCycles);
-    stageMs_[index] = nowMs - lastMs_;
-    stageCpuMs_[index] = (lastCpuMs_ >= 0 && nowCpuMs >= 0) ? nowCpuMs - lastCpuMs_ : -1;
-    stageCycles_[index] = (lastCyclesOk_ && nowCyclesOk)
-        ? static_cast<int64_t>(nowCycles - lastCycles_) : -1;
+    const Boundary now = readBoundary();
+    stageMs_[index] = now.ms - lastMs_;
+    stageCpuMs_[index] = (lastCpuMs_ >= 0 && now.cpuMs >= 0) ? now.cpuMs - lastCpuMs_ : -1;
+    stageCycles_[index] = (lastCyclesOk_ && now.cyclesOk)
+        ? static_cast<int64_t>(now.cycles - lastCycles_) : -1;
     stageSeen_[index] = true;
-    if (nowCpuMs < 0) cpuFailed_ = true;
-    lastMs_ = nowMs;
-    lastCpuMs_ = nowCpuMs;
-    lastCycles_ = nowCycles;
-    lastCyclesOk_ = nowCyclesOk;
+    lastMs_ = now.ms;
+    lastCpuMs_ = now.cpuMs;
+    lastCycles_ = now.cycles;
+    lastCyclesOk_ = now.cyclesOk;
+    lastWasStage_ = true;
+  }
+
+  // Closes a substage that does not APPLY to this block (audio decode for an
+  // instrument or a zero-frame flush, say). The boundary still advances - one
+  // read, reused as the next stage's start, so the following stage is not
+  // charged for this interval - but no duration is recorded: the stage's
+  // fields stay -1 (not applicable), never an invented zero-cost measurement,
+  // and prepareStageSumMs excludes it. No-op, like markStage, when detailed
+  // instrumentation is disabled.
+  void markStageNotApplicable(PrepareStage stage) {
+    if (!detailedEnabled_) return;
+    const int index = static_cast<int>(stage);
+    if (index < 0 || index >= static_cast<int>(PrepareStage::Count)) return;
+    const Boundary now = readBoundary();
+    lastMs_ = now.ms;
+    lastCpuMs_ = now.cpuMs;
+    lastCycles_ = now.cycles;
+    lastCyclesOk_ = now.cyclesOk;
     lastWasStage_ = true;
   }
 
@@ -366,9 +423,13 @@ class ProcessSpanRecorder {
     // Likewise a single failed cycle read invalidates the block's cycle
     // fields: a partial cycle partition would invite exactly the kind of
     // summed-and-converted arithmetic this measurement exists to prevent.
-    const bool cyclesOk = !cyclesFailed_;
+    // With detailed instrumentation disabled no cycle read was attempted, so
+    // cycles are unsupported-by-choice here; detailedTimingsEnabled (written
+    // below, on every block) is what tells "off" from "clock failed".
+    const bool cyclesOk = detailedEnabled_ && !cyclesFailed_;
     out_->cpuTimingSupported = cpuOk;
     out_->cycleTimingSupported = cyclesOk;
+    out_->detailedTimingsEnabled = detailedEnabled_;
     out_->cycleReadOverheadNs = cycleReadOverheadNs_;
     // Without both marks the callback was never bracketed - an early throw, say -
     // and inventing spans would be worse than reporting none.
@@ -389,7 +450,10 @@ class ProcessSpanRecorder {
       // Substages: written only for stages the host actually marked, and only
       // when the aggregate they partition was bracketed. Their wall sum is
       // carried separately so evidence compares partition vs aggregate
-      // directly (prepareStageSumMs == hostPrepareMs when all six ran).
+      // directly (prepareStageSumMs == hostPrepareMs when every applicable
+      // stage ran; not-applicable stages are excluded from both their fields
+      // and the sum). With detailed instrumentation disabled no stage was
+      // marked, so every stage field and the sum stay -1.
       double stageSumMs = 0;
       bool anyStage = false;
       for (int i = 0; i < static_cast<int>(PrepareStage::Count); ++i) {
@@ -420,7 +484,31 @@ class ProcessSpanRecorder {
   }
 
  private:
+  struct Boundary {
+    double ms = -1;
+    double cpuMs = -1;
+    uint64_t cycles = 0;
+    bool cyclesOk = false;
+  };
+
+  // One read of every enabled clock. Only called on the detailed path
+  // (markStage/markStageNotApplicable check first); a -1 CPU read anywhere
+  // marks the block's CPU fields unsupported, as before.
+  Boundary readBoundary() {
+    Boundary now;
+    now.ms = wall_();
+    now.cpuMs = cpu_();
+    now.cyclesOk = readCycles(now.cycles);
+    if (now.cpuMs < 0) cpuFailed_ = true;
+    return now;
+  }
+
   bool readCycles(uint64_t& out) {
+    // Detailed instrumentation off: the cycle clock is never touched, so
+    // ordinary processing pays no cycle-read cost at all. This is not a
+    // failure - finish() reports cycles unsupported because detailed
+    // measurement was off (detailedTimingsEnabled distinguishes the two).
+    if (!detailedEnabled_) { out = 0; return false; }
     uint64_t value = 0;
     const bool ok = cycles_ != nullptr && cycles_(value);
     if (!ok) cyclesFailed_ = true;
@@ -436,33 +524,36 @@ class ProcessSpanRecorder {
 
   static void setStageWall(ProcessTimings& t, int index, double value) {
     switch (index) {
-      case 0: t.stageDecodeMs = value; break;
-      case 1: t.stagePendingParamsMs = value; break;
-      case 2: t.stageApplyParamsMs = value; break;
-      case 3: t.stageContractChecksMs = value; break;
-      case 4: t.stageClearOutputsMs = value; break;
+      case 0: t.stageRequestPrepMs = value; break;
+      case 1: t.stageDecodeMs = value; break;
+      case 2: t.stagePendingParamsMs = value; break;
+      case 3: t.stageApplyParamsMs = value; break;
+      case 4: t.stageContractChecksMs = value; break;
+      case 5: t.stageClearOutputsMs = value; break;
       default: t.stageContextCopyMs = value; break;
     }
   }
 
   static void setStageCpu(ProcessTimings& t, int index, double value) {
     switch (index) {
-      case 0: t.stageDecodeCpuMs = value; break;
-      case 1: t.stagePendingParamsCpuMs = value; break;
-      case 2: t.stageApplyParamsCpuMs = value; break;
-      case 3: t.stageContractChecksCpuMs = value; break;
-      case 4: t.stageClearOutputsCpuMs = value; break;
+      case 0: t.stageRequestPrepCpuMs = value; break;
+      case 1: t.stageDecodeCpuMs = value; break;
+      case 2: t.stagePendingParamsCpuMs = value; break;
+      case 3: t.stageApplyParamsCpuMs = value; break;
+      case 4: t.stageContractChecksCpuMs = value; break;
+      case 5: t.stageClearOutputsCpuMs = value; break;
       default: t.stageContextCopyCpuMs = value; break;
     }
   }
 
   static void setStageCycles(ProcessTimings& t, int index, int64_t value) {
     switch (index) {
-      case 0: t.stageDecodeCycles = value; break;
-      case 1: t.stagePendingParamsCycles = value; break;
-      case 2: t.stageApplyParamsCycles = value; break;
-      case 3: t.stageContractChecksCycles = value; break;
-      case 4: t.stageClearOutputsCycles = value; break;
+      case 0: t.stageRequestPrepCycles = value; break;
+      case 1: t.stageDecodeCycles = value; break;
+      case 2: t.stagePendingParamsCycles = value; break;
+      case 3: t.stageApplyParamsCycles = value; break;
+      case 4: t.stageContractChecksCycles = value; break;
+      case 5: t.stageClearOutputsCycles = value; break;
       default: t.stageContextCopyCycles = value; break;
     }
   }
@@ -471,6 +562,7 @@ class ProcessSpanRecorder {
   double (*wall_)();
   double (*cpu_)();
   bool (*cycles_)(uint64_t& out);
+  bool detailedEnabled_;
   double cpuStepMs_;
   double cycleReadOverheadNs_;
   double startMs_;

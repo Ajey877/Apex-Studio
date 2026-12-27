@@ -567,6 +567,13 @@ public:
     TimingClocks clocks{};
     clocks.cpuStepMs = g_apexObservedCpuStepMs;
     clocks.cycleReadOverheadNs = g_apexCycleReadOverheadNs;
+    // Detailed substage/cycle instrumentation is opt-in per request: the
+    // client sends `detailedTimings` only for explicitly enabled diagnostic
+    // sessions (see client.mjs). Absent means disabled - the backward-
+    // compatible default - so ordinary processing, the five-run acceptance
+    // and older clients never pay for the extra clock reads. The reply
+    // echoes which mode measured each block (helperDetailedTimingsEnabled).
+    clocks.detailedEnabled = request.value("detailedTimings", false);
     ProcessSpanRecorder span(timings, clocks);
     require(processing, "Plugin processing is suspended; reopen instance");
     const int frames = integer(request, "frames", flush ? 0 : 1, kMaxBlock);
@@ -599,16 +606,31 @@ public:
         }
         checked(events.addEvent(event), "Event queue full");
       }
+      // Instrument: request validation + event preparation end here. There
+      // is no audio decode stage for an instrument, so Decode is marked not
+      // applicable - reported as such (-1), never as a zero-cost measurement.
+      span.markStage(PrepareStage::RequestPrep);
+      span.markStageNotApplicable(PrepareStage::Decode);
     } else {
       require(inputEvents.empty(), "MIDI events cannot be sent to a VST3 audio effect");
       if (frames > 0) {
         require(request.contains("audio") && request.at("audio").is_string(), "VST3 effect process requires stereo input audio");
+        // Request validation ends where decoding begins. The Decode substage
+        // below is ONLY this decodePlanarAudio call (base64 decode + input
+        // buffer allocation) - it must never be labelled as covering the
+        // validation/event-preparation interval above it.
+        span.markStage(PrepareStage::RequestPrep);
         inputAudio = decodePlanarAudio(request.at("audio").get<std::string>(), frames);
+        span.markStage(PrepareStage::Decode);
+      } else {
+        // Zero-frame flush: no audio arrives, so no decode applies.
+        span.markStage(PrepareStage::RequestPrep);
+        span.markStageNotApplicable(PrepareStage::Decode);
       }
     }
     // Substages partition hostPrepareMs (see process-timings.hpp). Measurement
-    // only: each mark reads three clocks and changes nothing about the work.
-    span.markStage(PrepareStage::Decode);
+    // only: each mark reads the enabled clocks and changes nothing about the
+    // work; with detailed instrumentation disabled they read nothing at all.
     if (!isInstrument && frames > 0 && !pendingEffectParameters.empty()) {
       std::set<ParamID> requested;
       if (request.contains("parameters") && request.at("parameters").is_array())
@@ -1065,27 +1087,38 @@ int main(int argc, char** argv) {
                // fields above. High wall + low cycles is consistent with the
                // thread being off-CPU; high wall + high cycles with executed
                // work. -1 with helperCycleSupported false means unmeasured.
+               // helperDetailedTimingsEnabled says whether THIS block opted
+               // into substage/cycle measurement at all: false (the ordinary
+               // default) means those fields are -1 because they were never
+               // measured, which is distinct from a failed cycle clock.
+               {"helperDetailedTimingsEnabled", timings.detailedTimingsEnabled},
                {"helperCycleSupported", timings.cycleTimingSupported},
                {"helperInstanceProcessCycles", timings.instanceProcessCycles},
                {"helperHostPrepareCycles", timings.hostPrepareCycles},
                {"helperPluginCallbackCycles", timings.pluginCallbackCycles},
                {"helperHostCollectCycles", timings.hostCollectCycles},
-               // The six preparation substages partitioning helperHostPrepareMs,
-               // each on wall (Ms), thread-CPU (CpuMs) and raw cycles (Cycles).
-               // Sum of the Ms substages is helperPrepareStageSumMs, which the
-               // evidence compares against helperHostPrepareMs directly.
+               // The seven preparation substages partitioning helperHostPrepareMs,
+               // each on wall (Ms), thread-CPU (CpuMs) and raw cycles (Cycles):
+               // requestPrep (validation/event preparation), decode (ONLY the
+               // base64 decode + allocation; -1 not-applicable for instruments
+               // and flushes), then the remaining five. Sum of the measured Ms
+               // substages is helperPrepareStageSumMs, which the evidence
+               // compares against helperHostPrepareMs directly.
+               {"helperStageRequestPrepMs", timings.stageRequestPrepMs},
                {"helperStageDecodeMs", timings.stageDecodeMs},
                {"helperStagePendingParamsMs", timings.stagePendingParamsMs},
                {"helperStageApplyParamsMs", timings.stageApplyParamsMs},
                {"helperStageContractChecksMs", timings.stageContractChecksMs},
                {"helperStageClearOutputsMs", timings.stageClearOutputsMs},
                {"helperStageContextCopyMs", timings.stageContextCopyMs},
+               {"helperStageRequestPrepCpuMs", timings.stageRequestPrepCpuMs},
                {"helperStageDecodeCpuMs", timings.stageDecodeCpuMs},
                {"helperStagePendingParamsCpuMs", timings.stagePendingParamsCpuMs},
                {"helperStageApplyParamsCpuMs", timings.stageApplyParamsCpuMs},
                {"helperStageContractChecksCpuMs", timings.stageContractChecksCpuMs},
                {"helperStageClearOutputsCpuMs", timings.stageClearOutputsCpuMs},
                {"helperStageContextCopyCpuMs", timings.stageContextCopyCpuMs},
+               {"helperStageRequestPrepCycles", timings.stageRequestPrepCycles},
                {"helperStageDecodeCycles", timings.stageDecodeCycles},
                {"helperStagePendingParamsCycles", timings.stagePendingParamsCycles},
                {"helperStageApplyParamsCycles", timings.stageApplyParamsCycles},

@@ -61,6 +61,11 @@ export class NativeVst3Client {
   #dead;
   #queued = 0;
   #timeoutMs;
+  // Detailed-instrumentation opt-in (substage marks + cycle reads in the
+  // helper). Explicit constructor option, default false; the packaged
+  // diagnostic passes it through the service layer, ordinary application use
+  // never sets it, so ordinary audio pays nothing for it.
+  #detailedTimings = false;
   #exited;
   #pid = null;
   #batched = false;
@@ -96,8 +101,9 @@ export class NativeVst3Client {
    * This is diagnostic text only; it never takes part in the protocol.
    */
   diagnostics() { return { stdout: this.#stdout.snapshot(), stderr: this.#stderr.snapshot() }; }
-  constructor(executable, { timeoutMs = 10000 } = {}) {
+  constructor(executable, { timeoutMs = 10000, detailedTimings = false } = {}) {
     this.#timeoutMs = timeoutMs;
+    this.#detailedTimings = Boolean(detailedTimings);
     this.#lifecycle.constructedAtMs = performance.now();
     // A `.cmd`/`.bat` helper cannot be spawned with shell:false on Windows
     // (spawn raises EINVAL), so batch helpers go through cmd.exe. The real
@@ -187,21 +193,25 @@ export class NativeVst3Client {
             // Smallest CPU-clock advance measured at helper startup. A zero *CpuMs
             // above means "below this step", never "no CPU used".
             'helperCpuClockObservedStepMs',
-            // Raw per-thread CPU CYCLES for the four spans and the six
+            // Raw per-thread CPU CYCLES for the four spans and the seven
             // preparation substages. Counts, not durations - copied verbatim,
             // never converted to milliseconds anywhere in this layer.
             'helperInstanceProcessCycles', 'helperHostPrepareCycles',
             'helperPluginCallbackCycles', 'helperHostCollectCycles',
-            'helperStageDecodeCycles', 'helperStagePendingParamsCycles',
+            'helperStageRequestPrepCycles', 'helperStageDecodeCycles',
+            'helperStagePendingParamsCycles',
             'helperStageApplyParamsCycles', 'helperStageContractChecksCycles',
             'helperStageClearOutputsCycles', 'helperStageContextCopyCycles',
-            // Preparation substages on wall and thread-CPU clocks. The six Ms
-            // substages partition helperHostPrepareMs; helperPrepareStageSumMs
-            // is their measured sum, carried for a direct partition check.
-            'helperStageDecodeMs', 'helperStagePendingParamsMs',
+            // Preparation substages on wall and thread-CPU clocks. The seven
+            // Ms substages partition helperHostPrepareMs (requestPrep first,
+            // then decode alone); helperPrepareStageSumMs is their measured
+            // sum, carried for a direct partition check.
+            'helperStageRequestPrepMs', 'helperStageDecodeMs',
+            'helperStagePendingParamsMs',
             'helperStageApplyParamsMs', 'helperStageContractChecksMs',
             'helperStageClearOutputsMs', 'helperStageContextCopyMs',
-            'helperStageDecodeCpuMs', 'helperStagePendingParamsCpuMs',
+            'helperStageRequestPrepCpuMs', 'helperStageDecodeCpuMs',
+            'helperStagePendingParamsCpuMs',
             'helperStageApplyParamsCpuMs', 'helperStageContractChecksCpuMs',
             'helperStageClearOutputsCpuMs', 'helperStageContextCopyCpuMs',
             'helperPrepareStageSumMs',
@@ -214,7 +224,11 @@ export class NativeVst3Client {
             'helperCpuClockTickObserved',
             // False means the cycle clock was unavailable or a read failed:
             // every *Cycles field then stays at its -1/null "not measured".
-            'helperCycleSupported']) {
+            'helperCycleSupported',
+            // Whether this block opted into detailed instrumentation at all.
+            // False is the ordinary default (substage/cycle fields unmeasured
+            // by choice); absent from an older helper it stays null here.
+            'helperDetailedTimingsEnabled']) {
             if (typeof result[flag] === 'boolean') pending.timings[flag] = result[flag];
           }
           if (typeof result.helperProcessIsFlush === 'boolean') {
@@ -281,15 +295,19 @@ export class NativeVst3Client {
       // Absent helper fields stay null here too: a stub/older helper that never
       // reports substages or cycles leaves them visibly unmeasured.
       stamp.helperCycleSupported = null;
+      stamp.helperDetailedTimingsEnabled = null;
       stamp.helperInstanceProcessCycles = null; stamp.helperHostPrepareCycles = null;
       stamp.helperPluginCallbackCycles = null; stamp.helperHostCollectCycles = null;
-      stamp.helperStageDecodeMs = null; stamp.helperStagePendingParamsMs = null;
+      stamp.helperStageRequestPrepMs = null; stamp.helperStageDecodeMs = null;
+      stamp.helperStagePendingParamsMs = null;
       stamp.helperStageApplyParamsMs = null; stamp.helperStageContractChecksMs = null;
       stamp.helperStageClearOutputsMs = null; stamp.helperStageContextCopyMs = null;
-      stamp.helperStageDecodeCpuMs = null; stamp.helperStagePendingParamsCpuMs = null;
+      stamp.helperStageRequestPrepCpuMs = null; stamp.helperStageDecodeCpuMs = null;
+      stamp.helperStagePendingParamsCpuMs = null;
       stamp.helperStageApplyParamsCpuMs = null; stamp.helperStageContractChecksCpuMs = null;
       stamp.helperStageClearOutputsCpuMs = null; stamp.helperStageContextCopyCpuMs = null;
-      stamp.helperStageDecodeCycles = null; stamp.helperStagePendingParamsCycles = null;
+      stamp.helperStageRequestPrepCycles = null; stamp.helperStageDecodeCycles = null;
+      stamp.helperStagePendingParamsCycles = null;
       stamp.helperStageApplyParamsCycles = null; stamp.helperStageContractChecksCycles = null;
       stamp.helperStageClearOutputsCycles = null; stamp.helperStageContextCopyCycles = null;
       stamp.helperPrepareStageSumMs = null;
@@ -385,14 +403,21 @@ export class NativeVst3Client {
   async parameters(changes) { return (await this.request({ command: 'parameters', parameters: changes })).parameters; }
   async snapshot() { return (await this.request({ command: 'snapshot' })).state; }
   process(frames, events = [], parameters = [], bpm = 120) {
-    return this.request({ command: 'process', frames, events, parameters, bpm });
+    const message = { command: 'process', frames, events, parameters, bpm };
+    // Detailed instrumentation is per-request opt-in: present only when this
+    // client was explicitly constructed for a diagnostic session. Absent
+    // means disabled, which is what older helpers already assume.
+    if (this.#detailedTimings) message.detailedTimings = true;
+    return this.request(message);
   }
   processAudio(frames, samples, parameters = [], bpm = 120, timings) {
     if (!Number.isInteger(frames) || frames < 1 || frames > 16384 ||
       !(samples instanceof Float32Array) || samples.length !== frames * 2 ||
       samples.some(sample => !Number.isFinite(sample))) throw new Error('Invalid planar stereo VST3 audio block');
     const bytes = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
-    return this.request({ command: 'process', frames, events: [], parameters, bpm, audio: bytes.toString('base64') }, timings);
+    const message = { command: 'process', frames, events: [], parameters, bpm, audio: bytes.toString('base64') };
+    if (this.#detailedTimings) message.detailedTimings = true;
+    return this.request(message, timings);
   }
   async dispose() {
     // Kill rather than waiting on untrusted plugin teardown forever. Destructors

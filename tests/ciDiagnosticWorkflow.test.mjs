@@ -217,6 +217,46 @@ test('the diagnostic attempts all sixty and continues after individual failures'
   assert.equal(diagnostic.env.APEX_NATIVE_MONITORING_CONTINUE_AFTER_FAILURE, '1');
 });
 
+test('detailed instrumentation is opted into only by the diagnostic step, and propagated explicitly', () => {
+  // The substage/cycle measurements cost extra clock reads per block, so
+  // they are opt-in for diagnostic sessions only. The nightly/manual
+  // diagnostic step sets the flag; the five-run gate - and the job as a
+  // whole - must not, or ordinary PR processing would pay for detail it
+  // never asked for.
+  assert.equal(diagnostic.env.APEX_VST3_DETAILED_TIMINGS, '1',
+    'the scheduled/manual diagnostic explicitly enables detailed timings');
+  assert.equal(gate.env.APEX_VST3_DETAILED_TIMINGS, undefined,
+    'the five-run PR gate must not enable detailed timings');
+  assert.equal((job.env || {}).APEX_VST3_DETAILED_TIMINGS, undefined,
+    'no job-level env may leak the opt-in into the gate');
+
+  // Each hop from workflow to helper is explicit, not inherited by accident:
+  // script launch env ('1'/'0' by its own environment) -> desktop main reads
+  // it into the service -> service forwards to session clients -> client
+  // sends the per-request field.
+  const read = (relative) => readFileSync(path.join(root, relative), 'utf8');
+  assert.match(
+    read('scripts/packaged-native-monitoring-acceptance.mjs'),
+    /APEX_VST3_DETAILED_TIMINGS: process\.env\.APEX_VST3_DETAILED_TIMINGS === '1' \? '1' : '0'/,
+    'the acceptance script must scope the flag explicitly into the app launch env',
+  );
+  assert.match(
+    read('desktop-vst3.cjs'),
+    /process\.env\.APEX_VST3_DETAILED_TIMINGS === '1'/,
+    'the desktop main process must read the flag into the service construction',
+  );
+  assert.match(
+    read('native/vst3/service.mjs'),
+    /detailedTimings: this\.#detailedTimings/,
+    'the service must forward the opt-in to session clients',
+  );
+  assert.match(
+    read('native/vst3/client.mjs'),
+    /message\.detailedTimings = true/,
+    'the client must send the per-request opt-in field (helper defaults absent = disabled)',
+  );
+});
+
 test('no repetition is retried: the diagnostic never lowers or repeats a run count', () => {
   const diagnosticSteps = job.steps.filter(
     (s) => String(s.run || '').includes('test:native-monitoring-packaged'),
