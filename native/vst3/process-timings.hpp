@@ -33,6 +33,27 @@
 //   hostCollect    just after     -> method exit
 // They must never be added to the total.
 //
+// A THIRD MEASUREMENT, ADDED FOR THE COLD-START QUESTION: raw per-thread CPU
+// CYCLES (Windows QueryThreadCycleTime). The GetThreadTimes CPU clock above
+// advances in whole ~15.625 ms steps on the CI runners, which is coarser than
+// the spans being attributed, so wall-minus-CpuMs cannot separate "the thread
+// executed expensive host code" from "the thread was descheduled" inside a
+// 13 ms preparation span. Cycle deltas have no such step. They are reported as
+// RAW CYCLES under *Cycles names and are NEVER converted to milliseconds: this
+// file has no frequency constant and inventing one would manufacture a duration
+// nobody measured. A stage with high wall time and low cycle delta is evidence
+// consistent with the thread being off-CPU; high wall with high cycles is
+// evidence consistent with executed work. Either reading covers this thread
+// only, exactly like *CpuMs.
+//
+// HOST PREPARATION IS ALSO SPLIT: hostPrepareMs is partitioned into six
+// consecutive substages (decode, pending-parameter queueing, parameter
+// application, restart/latency contract checks, output clearing, and
+// ProcessContext/input copying), each measured on all three clocks. The
+// substages sum to hostPrepareMs by construction and must never be added to
+// it; `prepareStageSumMs` carries that sum so evidence can check the partition
+// against the aggregate directly.
+//
 // Both clocks are monotonic. Wall uses steady_clock; CPU uses the OS per-thread
 // CPU clock. Epoch stamps live only in host.cpp, where a value is compared with
 // another process.
@@ -43,6 +64,7 @@
 // claim the work was free.
 
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 
 #if defined(_WIN32)
@@ -76,6 +98,48 @@ struct ProcessTimings {
   // zero CPU. It is NOT the clock's exact resolution - nothing here measures that
   // - and it must not be reported as one.
   double cpuClockObservedStepMs = -1;
+  // Raw per-thread CPU CYCLES for the same four spans (Windows
+  // QueryThreadCycleTime). Counts, not durations: never converted to ms and
+  // never added to any *Ms field. -1 means the cycle clock was unavailable or
+  // a read failed mid-block; `cycleTimingSupported` says which.
+  int64_t instanceProcessCycles = -1;
+  int64_t hostPrepareCycles = -1;
+  int64_t pluginCallbackCycles = -1;
+  int64_t hostCollectCycles = -1;
+  bool cycleTimingSupported = false;
+  // Six consecutive substages partitioning hostPrepareMs, each on all three
+  // clocks. Wall *Ms, thread-CPU *CpuMs, raw *Cycles. -1 means not measured
+  // (stage not reached, or that clock unavailable). The substages sum to
+  // hostPrepareMs when all six were marked; they are never additional time.
+  double stageDecodeMs = -1;          // entry: base64 decode + input buffer alloc
+  double stagePendingParamsMs = -1;   // saved-parameter queue construction
+  double stageApplyParamsMs = -1;     // parameter application/validation
+  double stageContractChecksMs = -1;  // restart-flag + ProcessData contract checks
+  double stageClearOutputsMs = -1;    // output-buffer clearing
+  double stageContextCopyMs = -1;     // ProcessContext setup + input-buffer copy
+  double stageDecodeCpuMs = -1;
+  double stagePendingParamsCpuMs = -1;
+  double stageApplyParamsCpuMs = -1;
+  double stageContractChecksCpuMs = -1;
+  double stageClearOutputsCpuMs = -1;
+  double stageContextCopyCpuMs = -1;
+  int64_t stageDecodeCycles = -1;
+  int64_t stagePendingParamsCycles = -1;
+  int64_t stageApplyParamsCycles = -1;
+  int64_t stageContractChecksCycles = -1;
+  int64_t stageClearOutputsCycles = -1;
+  int64_t stageContextCopyCycles = -1;
+  // Sum of the measured substage wall times (only stages that were marked),
+  // carried so evidence can compare the partition against hostPrepareMs
+  // directly instead of re-adding fields. -1 when the callback was never
+  // bracketed, matching the other sub-spans.
+  double prepareStageSumMs = -1;
+  // Measured cost of ONE cycle-clock read, in nanoseconds, from the one-time
+  // startup microbenchmark (see measureCycleReadOverheadNs). Reported so the
+  // instrumentation's own weight is visible next to the spans it instruments;
+  // -1 when the cycle clock is unavailable. It is an estimate of read cost,
+  // not a span, and is never added to any total.
+  double cycleReadOverheadNs = -1;
   int frames = -1;                // block size actually processed
   bool flush = false;             // zero-frame flush, excluded from audio stats
 };
@@ -112,6 +176,29 @@ inline double threadCpuMs() {
 #endif
 }
 
+// Raw per-thread CPU cycle count of the CURRENT thread, or false when the
+// platform offers no cycle counter. Windows: QueryThreadCycleTime, which needs
+// a handle with THREAD_QUERY_INFORMATION - OpenThread on the current thread
+// supplies one (the pseudo-handle is the fallback). The count is opaque: its
+// unit is processor cycles consumed by this thread, NOT time, and callers must
+// not convert it. Other platforms report unavailable rather than substituting
+// a nanosecond clock under a "cycles" name.
+inline bool threadCycleCount(uint64_t& out) {
+#if defined(_WIN32)
+  static HANDLE threadHandle = []() {
+    HANDLE opened = ::OpenThread(THREAD_QUERY_INFORMATION, FALSE, ::GetCurrentThreadId());
+    return opened != nullptr ? opened : ::GetCurrentThread();
+  }();
+  ULONG64 cycles = 0;
+  if (!::QueryThreadCycleTime(threadHandle, &cycles)) return false;
+  out = static_cast<uint64_t>(cycles);
+  return true;
+#else
+  (void)out;
+  return false;
+#endif
+}
+
 // Busy-waits until the current thread's CPU clock is observed to advance, and
 // returns that advance in ms - the smallest step this process has actually seen.
 // Returns -1 when the platform has no such clock or no tick arrived within the
@@ -138,33 +225,122 @@ inline double measureCpuClockStepMs(double wallBudgetMs = 250.0) {
   return -1;  // the clock never advanced inside the budget: unknown, not zero
 }
 
-// The two clock sources, injectable so the unsupported-CPU path can be exercised
-// directly. Production callers use the defaults; nothing else changes.
+// The clock sources, injectable so the unsupported/failing paths can be
+// exercised directly. Production callers use the defaults; nothing else changes.
 struct TimingClocks {
   double (*wall)() = &monotonicMs;
   double (*cpu)() = &threadCpuMs;
+  // Raw thread-cycle source: fills `out` and returns true, or returns false for
+  // unavailable/failed. A failed read anywhere in a block invalidates that
+  // block's cycle fields (they stay -1); wall and CPU-ms spans are unaffected.
+  bool (*cycles)(uint64_t& out) = &threadCycleCount;
   // Measured once by the helper at startup, off the audio path, and passed in.
   // The recorder must never measure it itself: doing so would put a busy-wait
   // inside Instance::process(), which is the very path under measurement.
   double cpuStepMs = -1;
+  // Measured the same way (startup microbenchmark), passed in for the same
+  // reason. See measureCycleReadOverheadNs.
+  double cycleReadOverheadNs = -1;
 };
 
-// Records both clocks for the three sub-spans. Constructed at method entry; the two
-// mark* calls bracket the plug-in callback; finish() writes the result.
+// Measures the wall cost of one cycle-clock read by issuing `iterations` reads
+// back to back between two wall stamps, off the audio path at helper startup.
+// Returns nanoseconds per read, or -1 when the cycle clock is unavailable
+// (the first read already fails). This is the instrumentation's own weight,
+// reported next to the spans so a reader can see that the extra clock reads
+// cost orders of magnitude less than the millisecond spans under study.
+inline double measureCycleReadOverheadNs(int iterations = 1000, TimingClocks clocks = {}) {
+  if (!clocks.cycles) return -1;
+  uint64_t sink = 0;
+  if (!clocks.cycles(sink)) return -1;  // unavailable: no overhead to report
+  if (iterations <= 0) iterations = 1;
+  const double startMs = clocks.wall();
+  for (int i = 0; i < iterations; ++i) {
+    if (!clocks.cycles(sink)) return -1;
+  }
+  const double endMs = clocks.wall();
+  (void)sink;
+  return (endMs - startMs) * 1000000.0 / static_cast<double>(iterations);
+}
+
+// The six consecutive host-preparation substages, in the order Instance::
+// process() executes them. markStage() is called at the END of each one; the
+// stage spans entry->Decode->PendingParams->...->ContextCopy, so together they
+// partition hostPrepareMs with no gaps and no overlaps.
+enum class PrepareStage {
+  Decode = 0,        // base64 input decode and buffer allocation
+  PendingParams,     // saved-parameter queue construction
+  ApplyParams,       // parameter application and validation
+  ContractChecks,    // restart-flag and ProcessData contract checks
+  ClearOutputs,      // output-buffer clearing
+  ContextCopy,       // ProcessContext construction and input-buffer copying
+  Count,
+};
+
+// Records all three clocks for the three aggregate sub-spans AND the six
+// preparation substages. Constructed at method entry; markStage() closes each
+// preparation substage; the two markCallback* calls bracket the plug-in
+// callback; finish() writes the result.
 //
 // A null `out` is supported, so callers that do not want timings pass nullptr.
 class ProcessSpanRecorder {
  public:
   explicit ProcessSpanRecorder(ProcessTimings* out, TimingClocks clocks = {})
-      : out_(out), wall_(clocks.wall), cpu_(clocks.cpu), cpuStepMs_(clocks.cpuStepMs),
-        startMs_(clocks.wall()), startCpuMs_(clocks.cpu()) {}
+      : out_(out), wall_(clocks.wall), cpu_(clocks.cpu), cycles_(clocks.cycles),
+        cpuStepMs_(clocks.cpuStepMs), cycleReadOverheadNs_(clocks.cycleReadOverheadNs),
+        startMs_(clocks.wall()), startCpuMs_(clocks.cpu()) {
+    startCyclesOk_ = readCycles(startCycles_);
+    lastMs_ = startMs_;
+    lastCpuMs_ = startCpuMs_;
+    lastCycles_ = startCycles_;
+    lastCyclesOk_ = startCyclesOk_;
+    if (startCpuMs_ < 0) cpuFailed_ = true;
+  }
+
+  // Closes one preparation substage at the current instant. The stage's spans
+  // run from the previous mark (method entry for the first stage) to here, on
+  // all three clocks, and the boundary readings are reused as the next stage's
+  // start - one read per mark, so the substages partition hostPrepareMs
+  // exactly rather than approximately.
+  void markStage(PrepareStage stage) {
+    const int index = static_cast<int>(stage);
+    if (index < 0 || index >= static_cast<int>(PrepareStage::Count)) return;
+    const double nowMs = wall_();
+    const double nowCpuMs = cpu_();
+    uint64_t nowCycles = 0;
+    const bool nowCyclesOk = readCycles(nowCycles);
+    stageMs_[index] = nowMs - lastMs_;
+    stageCpuMs_[index] = (lastCpuMs_ >= 0 && nowCpuMs >= 0) ? nowCpuMs - lastCpuMs_ : -1;
+    stageCycles_[index] = (lastCyclesOk_ && nowCyclesOk)
+        ? static_cast<int64_t>(nowCycles - lastCycles_) : -1;
+    stageSeen_[index] = true;
+    if (nowCpuMs < 0) cpuFailed_ = true;
+    lastMs_ = nowMs;
+    lastCpuMs_ = nowCpuMs;
+    lastCycles_ = nowCycles;
+    lastCyclesOk_ = nowCyclesOk;
+    lastWasStage_ = true;
+  }
 
   // Called immediately before processor->process(data). Everything the host did
-  // beforehand is therefore excluded from the callback span.
+  // beforehand is therefore excluded from the callback span. When the last
+  // substage was just marked, its boundary readings ARE the preparation end:
+  // re-reading the clocks would only insert an unmeasured gap between the
+  // substages and their aggregate.
   void markCallbackStart() {
-    prepareEndMs_ = wall_();
-    prepareEndCpuMs_ = cpu_();
+    if (lastWasStage_) {
+      prepareEndMs_ = lastMs_;
+      prepareEndCpuMs_ = lastCpuMs_;
+      prepareEndCycles_ = lastCycles_;
+      prepareEndCyclesOk_ = lastCyclesOk_;
+    } else {
+      prepareEndMs_ = wall_();
+      prepareEndCpuMs_ = cpu_();
+      prepareEndCyclesOk_ = readCycles(prepareEndCycles_);
+      if (prepareEndCpuMs_ < 0) cpuFailed_ = true;
+    }
     callbackStarted_ = true;
+    lastWasStage_ = false;
   }
 
   // Called immediately after processor->process(data) returns, before any host
@@ -172,17 +348,28 @@ class ProcessSpanRecorder {
   void markCallbackEnd() {
     callbackEndMs_ = wall_();
     callbackEndCpuMs_ = cpu_();
+    callbackEndCyclesOk_ = readCycles(callbackEndCycles_);
+    if (callbackEndCpuMs_ < 0) cpuFailed_ = true;
   }
 
   void finish(int frames, bool flush) {
     if (!out_) return;
     const double endMs = wall_();
     const double endCpuMs = cpu_();
-    // -1 from the first read means the platform has no per-thread CPU clock. Report
-    // that honestly instead of writing zeros that would read as free work.
-    const bool cpuOk = startCpuMs_ >= 0 && endCpuMs >= 0 &&
-                       prepareEndCpuMs_ >= 0 && callbackEndCpuMs_ >= 0;
+    uint64_t endCycles = 0;
+    const bool endCyclesOk = readCycles(endCycles);
+    if (endCpuMs < 0) cpuFailed_ = true;
+    // Any -1 CPU read (entry, a stage boundary, either callback mark, or here)
+    // means the CPU clock could not answer for this block. Report that
+    // honestly instead of writing zeros that would read as free work.
+    const bool cpuOk = !cpuFailed_;
+    // Likewise a single failed cycle read invalidates the block's cycle
+    // fields: a partial cycle partition would invite exactly the kind of
+    // summed-and-converted arithmetic this measurement exists to prevent.
+    const bool cyclesOk = !cyclesFailed_;
     out_->cpuTimingSupported = cpuOk;
+    out_->cycleTimingSupported = cyclesOk;
+    out_->cycleReadOverheadNs = cycleReadOverheadNs_;
     // Without both marks the callback was never bracketed - an early throw, say -
     // and inventing spans would be worse than reporting none.
     if (callbackStarted_) {
@@ -194,6 +381,26 @@ class ProcessSpanRecorder {
         out_->pluginCallbackCpuMs = callbackEndCpuMs_ - prepareEndCpuMs_;
         out_->hostCollectCpuMs = endCpuMs - callbackEndCpuMs_;
       }
+      if (cyclesOk) {
+        out_->hostPrepareCycles = cycleDelta(startCycles_, prepareEndCycles_);
+        out_->pluginCallbackCycles = cycleDelta(prepareEndCycles_, callbackEndCycles_);
+        out_->hostCollectCycles = cycleDelta(callbackEndCycles_, endCycles);
+      }
+      // Substages: written only for stages the host actually marked, and only
+      // when the aggregate they partition was bracketed. Their wall sum is
+      // carried separately so evidence compares partition vs aggregate
+      // directly (prepareStageSumMs == hostPrepareMs when all six ran).
+      double stageSumMs = 0;
+      bool anyStage = false;
+      for (int i = 0; i < static_cast<int>(PrepareStage::Count); ++i) {
+        if (!stageSeen_[i]) continue;
+        anyStage = true;
+        stageSumMs += stageMs_[i];
+        setStageWall(*out_, i, stageMs_[i]);
+        if (cpuOk) setStageCpu(*out_, i, stageCpuMs_[i]);
+        if (cyclesOk) setStageCycles(*out_, i, stageCycles_[i]);
+      }
+      if (anyStage) out_->prepareStageSumMs = stageSumMs;
     }
     out_->instanceProcessMs = endMs - startMs_;
     if (cpuOk) {
@@ -205,6 +412,7 @@ class ProcessSpanRecorder {
       out_->cpuClockTickObserved = cpuDelta > 0;
       out_->cpuClockObservedStepMs = cpuStepMs_;
     }
+    if (cyclesOk) out_->instanceProcessCycles = cycleDelta(startCycles_, endCycles);
     out_->frames = frames;
     // A zero-frame flush is not an audio block: folding it into per-block
     // statistics would drag the callback median towards zero and hide real cost.
@@ -212,15 +420,82 @@ class ProcessSpanRecorder {
   }
 
  private:
+  bool readCycles(uint64_t& out) {
+    uint64_t value = 0;
+    const bool ok = cycles_ != nullptr && cycles_(value);
+    if (!ok) cyclesFailed_ = true;
+    out = value;
+    return ok;
+  }
+
+  static int64_t cycleDelta(uint64_t from, uint64_t to) {
+    // Unsigned wraparound subtraction is well-defined; a block's delta is far
+    // below 2^63 cycles, so the cast cannot overflow in practice.
+    return static_cast<int64_t>(to - from);
+  }
+
+  static void setStageWall(ProcessTimings& t, int index, double value) {
+    switch (index) {
+      case 0: t.stageDecodeMs = value; break;
+      case 1: t.stagePendingParamsMs = value; break;
+      case 2: t.stageApplyParamsMs = value; break;
+      case 3: t.stageContractChecksMs = value; break;
+      case 4: t.stageClearOutputsMs = value; break;
+      default: t.stageContextCopyMs = value; break;
+    }
+  }
+
+  static void setStageCpu(ProcessTimings& t, int index, double value) {
+    switch (index) {
+      case 0: t.stageDecodeCpuMs = value; break;
+      case 1: t.stagePendingParamsCpuMs = value; break;
+      case 2: t.stageApplyParamsCpuMs = value; break;
+      case 3: t.stageContractChecksCpuMs = value; break;
+      case 4: t.stageClearOutputsCpuMs = value; break;
+      default: t.stageContextCopyCpuMs = value; break;
+    }
+  }
+
+  static void setStageCycles(ProcessTimings& t, int index, int64_t value) {
+    switch (index) {
+      case 0: t.stageDecodeCycles = value; break;
+      case 1: t.stagePendingParamsCycles = value; break;
+      case 2: t.stageApplyParamsCycles = value; break;
+      case 3: t.stageContractChecksCycles = value; break;
+      case 4: t.stageClearOutputsCycles = value; break;
+      default: t.stageContextCopyCycles = value; break;
+    }
+  }
+
   ProcessTimings* out_;
   double (*wall_)();
   double (*cpu_)();
+  bool (*cycles_)(uint64_t& out);
   double cpuStepMs_;
+  double cycleReadOverheadNs_;
   double startMs_;
   double startCpuMs_;
+  uint64_t startCycles_ = 0;
+  bool startCyclesOk_ = false;
+  // Most recent mark boundary (entry, or the last markStage).
+  double lastMs_ = -1;
+  double lastCpuMs_ = -1;
+  uint64_t lastCycles_ = 0;
+  bool lastCyclesOk_ = false;
+  bool lastWasStage_ = false;
   double prepareEndMs_ = -1;
   double prepareEndCpuMs_ = -1;
+  uint64_t prepareEndCycles_ = 0;
+  bool prepareEndCyclesOk_ = false;
   double callbackEndMs_ = -1;
   double callbackEndCpuMs_ = -1;
+  uint64_t callbackEndCycles_ = 0;
+  bool callbackEndCyclesOk_ = false;
   bool callbackStarted_ = false;
+  bool cpuFailed_ = false;
+  bool cyclesFailed_ = false;
+  double stageMs_[static_cast<int>(PrepareStage::Count)] = {};
+  double stageCpuMs_[static_cast<int>(PrepareStage::Count)] = {};
+  int64_t stageCycles_[static_cast<int>(PrepareStage::Count)] = {};
+  bool stageSeen_[static_cast<int>(PrepareStage::Count)] = {};
 };

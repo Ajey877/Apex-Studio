@@ -186,12 +186,35 @@ export class NativeVst3Client {
             'helperPluginCallbackCpuMs', 'helperHostCollectCpuMs',
             // Smallest CPU-clock advance measured at helper startup. A zero *CpuMs
             // above means "below this step", never "no CPU used".
-            'helperCpuClockObservedStepMs']) {
+            'helperCpuClockObservedStepMs',
+            // Raw per-thread CPU CYCLES for the four spans and the six
+            // preparation substages. Counts, not durations - copied verbatim,
+            // never converted to milliseconds anywhere in this layer.
+            'helperInstanceProcessCycles', 'helperHostPrepareCycles',
+            'helperPluginCallbackCycles', 'helperHostCollectCycles',
+            'helperStageDecodeCycles', 'helperStagePendingParamsCycles',
+            'helperStageApplyParamsCycles', 'helperStageContractChecksCycles',
+            'helperStageClearOutputsCycles', 'helperStageContextCopyCycles',
+            // Preparation substages on wall and thread-CPU clocks. The six Ms
+            // substages partition helperHostPrepareMs; helperPrepareStageSumMs
+            // is their measured sum, carried for a direct partition check.
+            'helperStageDecodeMs', 'helperStagePendingParamsMs',
+            'helperStageApplyParamsMs', 'helperStageContractChecksMs',
+            'helperStageClearOutputsMs', 'helperStageContextCopyMs',
+            'helperStageDecodeCpuMs', 'helperStagePendingParamsCpuMs',
+            'helperStageApplyParamsCpuMs', 'helperStageContractChecksCpuMs',
+            'helperStageClearOutputsCpuMs', 'helperStageContextCopyCpuMs',
+            'helperPrepareStageSumMs',
+            // Startup-measured cost of one cycle-clock read (ns), for scale.
+            'helperCycleReadOverheadNs']) {
             if (typeof result[field] === 'number') pending.timings[field] = result[field];
           }
           for (const flag of ['helperCpuTimingSupported',
             // True only when the CPU clock was seen to advance during the block.
-            'helperCpuClockTickObserved']) {
+            'helperCpuClockTickObserved',
+            // False means the cycle clock was unavailable or a read failed:
+            // every *Cycles field then stays at its -1/null "not measured".
+            'helperCycleSupported']) {
             if (typeof result[flag] === 'boolean') pending.timings[flag] = result[flag];
           }
           if (typeof result.helperProcessIsFlush === 'boolean') {
@@ -255,6 +278,22 @@ export class NativeVst3Client {
       stamp.helperInstanceProcessCpuMs = null; stamp.helperHostPrepareCpuMs = null;
       stamp.helperPluginCallbackCpuMs = null; stamp.helperHostCollectCpuMs = null;
       stamp.helperCpuTimingSupported = null;
+      // Absent helper fields stay null here too: a stub/older helper that never
+      // reports substages or cycles leaves them visibly unmeasured.
+      stamp.helperCycleSupported = null;
+      stamp.helperInstanceProcessCycles = null; stamp.helperHostPrepareCycles = null;
+      stamp.helperPluginCallbackCycles = null; stamp.helperHostCollectCycles = null;
+      stamp.helperStageDecodeMs = null; stamp.helperStagePendingParamsMs = null;
+      stamp.helperStageApplyParamsMs = null; stamp.helperStageContractChecksMs = null;
+      stamp.helperStageClearOutputsMs = null; stamp.helperStageContextCopyMs = null;
+      stamp.helperStageDecodeCpuMs = null; stamp.helperStagePendingParamsCpuMs = null;
+      stamp.helperStageApplyParamsCpuMs = null; stamp.helperStageContractChecksCpuMs = null;
+      stamp.helperStageClearOutputsCpuMs = null; stamp.helperStageContextCopyCpuMs = null;
+      stamp.helperStageDecodeCycles = null; stamp.helperStagePendingParamsCycles = null;
+      stamp.helperStageApplyParamsCycles = null; stamp.helperStageContractChecksCycles = null;
+      stamp.helperStageClearOutputsCycles = null; stamp.helperStageContextCopyCycles = null;
+      stamp.helperPrepareStageSumMs = null;
+      stamp.helperCycleReadOverheadNs = null;
     }
     const serializeStartedAtMs = performance.now();
     const text = JSON.stringify(message) + '\n';

@@ -6,6 +6,10 @@ import assert from 'node:assert/strict';
 import {
   cpuReadingState,
   summarizeCpuObservations,
+  summarizeCycleObservations,
+  cycleReadingState,
+  summarizeColdStageMaxima,
+  PREPARE_STAGE_FIELDS,
   CPU_OBSERVATION_INTERPRETATION,
   CPU_OBSERVATION_USAGE_LIMIT,
 } from '../scripts/lib/cpuObservation.mjs';
@@ -140,4 +144,64 @@ test('a failure with no surviving row is still attributed to its repetition', as
   assert.deepEqual(failingRepetitionIndices('PFP', []), [2]);
   assert.deepEqual(failingRepetitionIndices('PPP', [{ r: 1 }, { r: 2 }, { r: 3 }]), []);
   assert.deepEqual(failingRepetitionIndices('', []), []);
+});
+
+test('cycle readings are classified without ever becoming milliseconds', () => {
+  assert.equal(cycleReadingState({ helperCycleSupported: false, helperInstanceProcessCycles: -1 }),
+    'cycleClockUnavailable');
+  assert.equal(cycleReadingState({ helperCycleSupported: true }), 'cycleFieldNull');
+  assert.equal(cycleReadingState({ helperCycleSupported: true, helperInstanceProcessCycles: -1 }),
+    'cycleFieldNull');
+  assert.equal(cycleReadingState({ helperCycleSupported: true, helperInstanceProcessCycles: 0 }),
+    'zeroCycles');
+  assert.equal(cycleReadingState({ helperCycleSupported: true, helperInstanceProcessCycles: 48151623 }),
+    'positiveCycles');
+});
+
+test('the cycle summary counts states, maxima and overhead honestly', () => {
+  const summary = summarizeCycleObservations([
+    { helperCycleSupported: true, helperInstanceProcessCycles: 100, helperHostPrepareCycles: 80,
+      helperCycleReadOverheadNs: 42 },
+    { helperCycleSupported: true, helperInstanceProcessCycles: 99000000, helperHostPrepareCycles: 91000000 },
+    { helperCycleSupported: false, helperInstanceProcessCycles: -1 },
+    { helperCycleSupported: true, helperInstanceProcessCycles: 0 },
+    {},
+  ], { runsCounted: 60 });
+  assert.equal(summary.blocksExamined, 5);
+  assert.equal(summary.positiveCycles, 2);
+  assert.equal(summary.cycleClockUnavailable, 1);
+  assert.equal(summary.zeroCycles, 1);
+  assert.equal(summary.cycleFieldNull, 1);
+  assert.equal(summary.maxInstanceCycles, 99000000);
+  assert.equal(summary.maxHostPrepareCycles, 91000000);
+  assert.equal(summary.cycleReadOverheadNs, 42);
+  assert.equal(summary.runsCounted, 60);
+  assert.match(summary.interpretation, /never converted to milliseconds/);
+  assert.match(summary.usageLimit, /Must not by itself select/);
+});
+
+test('cold-stage maxima are per-sequence and ignore unmeasured values', () => {
+  const block = (sequence, decodeMs, decodeCycles) => ({
+    sequence,
+    helperStageDecodeMs: decodeMs, helperStageDecodeCpuMs: decodeMs / 2,
+    helperStageDecodeCycles: decodeCycles,
+    helperStagePendingParamsMs: 0.5, helperStagePendingParamsCpuMs: 0.5,
+    helperStagePendingParamsCycles: 1234,
+  });
+  const maxima = summarizeColdStageMaxima([
+    block(0, 1.2, 9000), block(0, 2.8, 4000),
+    block(2, 15.1, 300000), block(2, null, -1), block(2, 4.0, 50000),
+    block(9, 99.0, 99999999),
+  ]);
+  assert.deepEqual(maxima.map(entry => entry.seq), [0, 2],
+    'only cold-window sequences are summarised by default');
+  const seq2 = maxima.find(entry => entry.seq === 2);
+  assert.equal(seq2.decodeMs, 15.1);
+  assert.equal(seq2.decodeCycles, 300000);
+  assert.equal(seq2.pendingParamsCycles, 1234);
+  assert.equal(seq2.clearOutputsMs, null,
+    'a stage nobody measured reports null, not a fabricated zero maximum');
+  assert.equal(PREPARE_STAGE_FIELDS.length, 6);
+  assert.deepEqual(summarizeColdStageMaxima([]), []);
+  assert.deepEqual(summarizeColdStageMaxima([block(7, 1, 1)]), []);
 });

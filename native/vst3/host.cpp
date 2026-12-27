@@ -162,6 +162,10 @@ std::vector<float> decodePlanarAudio(const std::string& encoded, int frames) {
 // smallest step we measured" instead of being read as zero CPU. It is a measured
 // observation, not the clock's exact resolution.
 static double g_apexObservedCpuStepMs = -1;
+// Measured cost of one QueryThreadCycleTime read, from the startup
+// microbenchmark in main(). Reported with every block's timings so the
+// instrumentation overhead is visible; -1 when no cycle clock is available.
+static double g_apexCycleReadOverheadNs = -1;
 
 class Instance {
   // Declaration order matters: SDK objects are released BEFORE the module unloads.
@@ -562,6 +566,7 @@ public:
     // very span being measured.
     TimingClocks clocks{};
     clocks.cpuStepMs = g_apexObservedCpuStepMs;
+    clocks.cycleReadOverheadNs = g_apexCycleReadOverheadNs;
     ProcessSpanRecorder span(timings, clocks);
     require(processing, "Plugin processing is suspended; reopen instance");
     const int frames = integer(request, "frames", flush ? 0 : 1, kMaxBlock);
@@ -601,6 +606,9 @@ public:
         inputAudio = decodePlanarAudio(request.at("audio").get<std::string>(), frames);
       }
     }
+    // Substages partition hostPrepareMs (see process-timings.hpp). Measurement
+    // only: each mark reads three clocks and changes nothing about the work.
+    span.markStage(PrepareStage::Decode);
     if (!isInstrument && frames > 0 && !pendingEffectParameters.empty()) {
       std::set<ParamID> requested;
       if (request.contains("parameters") && request.at("parameters").is_array())
@@ -616,14 +624,18 @@ public:
         checked(queue->addPoint(0, entry.second, pointIndex), "Cannot queue saved effect parameter");
       }
     }
+    span.markStage(PrepareStage::PendingParams);
     if (request.contains("parameters")) applyParameters(request.at("parameters"), flush, flush ? -1 : frames);
+    span.markStage(PrepareStage::ApplyParams);
     assertNoActiveProcessRestartFlags(componentHandler->consumeRestartFlags());
     assertPreparedProcessDataMatchesContract();
+    span.markStage(PrepareStage::ContractChecks);
     for (int32 bus = 0; bus < data.numOutputs; ++bus) {
       data.outputs[bus].silenceFlags = 0;
       for (int32 ch = 0; ch < data.outputs[bus].numChannels; ++ch)
         std::fill_n(data.outputs[bus].channelBuffers32[ch], frames, 0.f);
     }
+    span.markStage(PrepareStage::ClearOutputs);
     ProcessContext context{};
     context.sampleRate = sampleRate;
     context.projectTimeSamples = cursor;
@@ -644,6 +656,7 @@ public:
     data.inputEvents = &events; data.outputEvents = &outputEvents;
     data.inputParameterChanges = &parameters; data.outputParameterChanges = &outputParameters;
     data.processContext = &context;
+    span.markStage(PrepareStage::ContextCopy);
     // Bracket the plug-in callback as tightly as possible: everything the host did
     // beforehand is already stamped, so host preparation cannot leak into this
     // span, and the host's own validation below cannot leak in either.
@@ -769,6 +782,14 @@ int main(int argc, char** argv) {
                "apex-vst3-host: observed CPU clock step %.6f ms%s\n",
                g_apexObservedCpuStepMs,
                g_apexObservedCpuStepMs < 0 ? " (no tick observed: unknown)" : "");
+  // Same treatment for the cycle clock's own read cost, measured once here so
+  // the extra clock reads inside Instance::process() can be judged against
+  // the millisecond spans they instrument. -1 when no cycle clock exists.
+  g_apexCycleReadOverheadNs = measureCycleReadOverheadNs(1000);
+  std::fprintf(stderr,
+               "apex-vst3-host: thread-cycle read overhead %.1f ns%s\n",
+               g_apexCycleReadOverheadNs,
+               g_apexCycleReadOverheadNs < 0 ? " (cycle clock unavailable)" : "");
   PlugProvider::setErrorStream(&std::cerr);
   // stdout and stderr are diagnostic streams. Plug-in debug output on either
   // is drained by the parent and can never be interpreted as a response or a
@@ -1039,6 +1060,42 @@ int main(int argc, char** argv) {
                // resolution and must not be reported as one.
                {"helperCpuClockTickObserved", timings.cpuClockTickObserved},
                {"helperCpuClockObservedStepMs", timings.cpuClockObservedStepMs},
+               // Raw per-thread CPU CYCLES for the same four spans. Counts, not
+               // durations: never converted to ms, never added to the *Ms
+               // fields above. High wall + low cycles is consistent with the
+               // thread being off-CPU; high wall + high cycles with executed
+               // work. -1 with helperCycleSupported false means unmeasured.
+               {"helperCycleSupported", timings.cycleTimingSupported},
+               {"helperInstanceProcessCycles", timings.instanceProcessCycles},
+               {"helperHostPrepareCycles", timings.hostPrepareCycles},
+               {"helperPluginCallbackCycles", timings.pluginCallbackCycles},
+               {"helperHostCollectCycles", timings.hostCollectCycles},
+               // The six preparation substages partitioning helperHostPrepareMs,
+               // each on wall (Ms), thread-CPU (CpuMs) and raw cycles (Cycles).
+               // Sum of the Ms substages is helperPrepareStageSumMs, which the
+               // evidence compares against helperHostPrepareMs directly.
+               {"helperStageDecodeMs", timings.stageDecodeMs},
+               {"helperStagePendingParamsMs", timings.stagePendingParamsMs},
+               {"helperStageApplyParamsMs", timings.stageApplyParamsMs},
+               {"helperStageContractChecksMs", timings.stageContractChecksMs},
+               {"helperStageClearOutputsMs", timings.stageClearOutputsMs},
+               {"helperStageContextCopyMs", timings.stageContextCopyMs},
+               {"helperStageDecodeCpuMs", timings.stageDecodeCpuMs},
+               {"helperStagePendingParamsCpuMs", timings.stagePendingParamsCpuMs},
+               {"helperStageApplyParamsCpuMs", timings.stageApplyParamsCpuMs},
+               {"helperStageContractChecksCpuMs", timings.stageContractChecksCpuMs},
+               {"helperStageClearOutputsCpuMs", timings.stageClearOutputsCpuMs},
+               {"helperStageContextCopyCpuMs", timings.stageContextCopyCpuMs},
+               {"helperStageDecodeCycles", timings.stageDecodeCycles},
+               {"helperStagePendingParamsCycles", timings.stagePendingParamsCycles},
+               {"helperStageApplyParamsCycles", timings.stageApplyParamsCycles},
+               {"helperStageContractChecksCycles", timings.stageContractChecksCycles},
+               {"helperStageClearOutputsCycles", timings.stageClearOutputsCycles},
+               {"helperStageContextCopyCycles", timings.stageContextCopyCycles},
+               {"helperPrepareStageSumMs", timings.prepareStageSumMs},
+               // Startup-measured cost of one cycle-clock read (ns). The
+               // instrumentation's own weight, reported for scale; never a span.
+               {"helperCycleReadOverheadNs", timings.cycleReadOverheadNs},
                {"helperProcessFrames", timings.frames},
                {"helperProcessIsFlush", timings.flush}}, pcm);
       } else if (command == "parameters") {

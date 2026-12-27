@@ -312,6 +312,16 @@ test('a helper that reports no spans leaves them null instead of inventing them'
     assert.equal(timings.helperProcessFrames, null);
     assert.equal(timings.helperProcessIsFlush, null);
     assert.equal(timings.helperDecodeMs, null);
+    // The substage/cycle instrumentation is additive: a helper that predates it
+    // leaves every new field null too - null is "not measured", and a zero
+    // would falsely read as "the stage was free".
+    assert.equal(timings.helperCycleSupported, null);
+    assert.equal(timings.helperInstanceProcessCycles, null);
+    assert.equal(timings.helperStageDecodeMs, null);
+    assert.equal(timings.helperStageDecodeCycles, null);
+    assert.equal(timings.helperStageContextCopyCpuMs, null);
+    assert.equal(timings.helperPrepareStageSumMs, null);
+    assert.equal(timings.helperCycleReadOverheadNs, null);
     assert.equal(timings.pipeAndScheduleMs, null);
     assert.equal(typeof timings.helperRoundTripMs, 'number', 'the main-process span is still measured');
   } finally {
@@ -333,6 +343,52 @@ test('omitting the timings argument leaves the protocol path unchanged', async (
     assert.equal(result.frames, 1024);
     assert.equal(typeof client.lifecycleTimings().openCompletedAtMs, 'number',
       'lifecycle stamps are collected regardless, they cost nothing per block');
+  } finally {
+    await client.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('substage and cycle fields pass through verbatim, never converted', async () => {
+  // The client must copy the helper's substage and raw-cycle fields exactly.
+  // Cycles in particular are counts: 123456789 must come back as 123456789,
+  // not as a millisecond figure derived from it by any assumed frequency.
+  setNativeHelperSpawnForTests(() => fakeHelper(request => {
+    if (request.command === 'open') return openResponse;
+    return { frames: request.frames,
+      helperInstanceProcessMs: 10, helperHostPrepareMs: 6,
+      helperPluginCallbackMs: 3, helperHostCollectMs: 1,
+      helperProcessFrames: request.frames, helperProcessIsFlush: false,
+      helperCycleSupported: true,
+      helperInstanceProcessCycles: 48151623, helperHostPrepareCycles: 23456789,
+      helperPluginCallbackCycles: 1000000, helperHostCollectCycles: 7654321,
+      helperStageDecodeMs: 2.5, helperStagePendingParamsMs: 0.1,
+      helperStageApplyParamsMs: 0.2, helperStageContractChecksMs: 0.3,
+      helperStageClearOutputsMs: 1.4, helperStageContextCopyMs: 1.5,
+      helperStageDecodeCpuMs: 2.25, helperStagePendingParamsCpuMs: 0.05,
+      helperStageApplyParamsCpuMs: 0.15, helperStageContractChecksCpuMs: 0.25,
+      helperStageClearOutputsCpuMs: 1.1, helperStageContextCopyCpuMs: 1.2,
+      helperStageDecodeCycles: 123456789, helperStagePendingParamsCycles: 111,
+      helperStageApplyParamsCycles: 222, helperStageContractChecksCycles: 333,
+      helperStageClearOutputsCycles: 444, helperStageContextCopyCycles: 555,
+      helperPrepareStageSumMs: 5.7, helperCycleReadOverheadNs: 250,
+      helperRepliedAtMs: Date.now() };
+  }));
+  const client = new NativeVst3Client('/fake/apex-vst3-host.exe', { timeoutMs: 5000 });
+  try {
+    await client.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const timings = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
+    assert.equal(timings.helperCycleSupported, true);
+    assert.equal(timings.helperInstanceProcessCycles, 48151623);
+    assert.equal(timings.helperHostPrepareCycles, 23456789);
+    assert.equal(timings.helperStageDecodeMs, 2.5);
+    assert.equal(timings.helperStageDecodeCpuMs, 2.25);
+    assert.equal(timings.helperStageDecodeCycles, 123456789,
+      'raw cycles pass through as counts, never converted to milliseconds');
+    assert.equal(timings.helperStageContextCopyCycles, 555);
+    assert.equal(timings.helperPrepareStageSumMs, 5.7);
+    assert.equal(timings.helperCycleReadOverheadNs, 250);
   } finally {
     await client.dispose();
     setNativeHelperSpawnForTests(null);

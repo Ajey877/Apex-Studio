@@ -55,6 +55,61 @@ struct Stepper {
 };
 double Stepper::value = 0;
 
+// Manually driven clocks for the substage/cycle tests: the test sets the exact
+// wall/cpu/cycle values between recorder marks, so every span is arithmetic,
+// not scheduling luck. `cyclesFailAfterCalls` scripts a mid-block failure:
+// reads succeed up to that call count and fail after it.
+struct ManualClocks {
+  static double wall;
+  static double cpu;
+  static uint64_t cycles;
+  static bool cyclesAvailable;
+  static int cyclesFailAfterCalls;
+  static int cyclesCalls;
+  static double wallNow() { return wall; }
+  static double cpuNow() { return cpu; }
+  static bool cyclesNow(uint64_t& out) {
+    ++cyclesCalls;
+    if (!cyclesAvailable || cyclesCalls > cyclesFailAfterCalls) return false;
+    out = cycles;
+    return true;
+  }
+  static void reset(double wallValue, double cpuValue, uint64_t cyclesValue) {
+    wall = wallValue;
+    cpu = cpuValue;
+    cycles = cyclesValue;
+    cyclesAvailable = true;
+    cyclesFailAfterCalls = 1000000;
+    cyclesCalls = 0;
+  }
+  static TimingClocks timingClocks() {
+    TimingClocks clocks{};
+    clocks.wall = &ManualClocks::wallNow;
+    clocks.cpu = &ManualClocks::cpuNow;
+    clocks.cycles = &ManualClocks::cyclesNow;
+    return clocks;
+  }
+};
+double ManualClocks::wall = 0;
+double ManualClocks::cpu = 0;
+uint64_t ManualClocks::cycles = 0;
+bool ManualClocks::cyclesAvailable = true;
+int ManualClocks::cyclesFailAfterCalls = 1000000;
+int ManualClocks::cyclesCalls = 0;
+
+// Cycle reads that cost a fixed 2 microseconds of wall time each, for the
+// overhead microbenchmark measurement.
+struct CycleCostClocks {
+  static double wall;
+  static double wallNow() { return wall; }
+  static bool cyclesNow(uint64_t& out) {
+    wall += 0.002;  // 2 microseconds, in ms
+    out = static_cast<uint64_t>(wall * 1000);
+    return true;
+  }
+};
+double CycleCostClocks::wall = 0;
+
 }  // namespace
 
 int main() {
@@ -292,6 +347,190 @@ int main() {
     check(std::fabs(cpuSum - t.instanceProcessCpuMs) < 1e-9, "CPU sub-spans partition the CPU total");
     check(t.hostPrepareCpuMs > 0 && t.pluginCallbackCpuMs > 0 && t.hostCollectCpuMs > 0,
           "each span receives its own non-zero CPU measurement");
+  }
+
+  {
+    // 10. The six preparation substages partition hostPrepareMs exactly, on
+    // wall, thread-CPU and raw-cycle clocks alike, and the aggregate cycle
+    // spans carry the same partition. Cycles are asserted as counts (never
+    // converted), and the startup overhead figure is propagated verbatim.
+    ManualClocks::reset(100.0, 1000.0, 1000000);
+    TimingClocks clocks = ManualClocks::timingClocks();
+    clocks.cycleReadOverheadNs = 1234.5;
+    ProcessTimings t{};
+    {
+      ProcessSpanRecorder span(&t, clocks);
+      ManualClocks::wall = 103; ManualClocks::cpu = 1003; ManualClocks::cycles += 3000;
+      span.markStage(PrepareStage::Decode);
+      ManualClocks::wall = 104; ManualClocks::cpu = 1004; ManualClocks::cycles += 500;
+      span.markStage(PrepareStage::PendingParams);
+      ManualClocks::wall = 105; ManualClocks::cpu = 1009; ManualClocks::cycles += 2500;
+      span.markStage(PrepareStage::ApplyParams);
+      ManualClocks::wall = 108; ManualClocks::cpu = 1010; ManualClocks::cycles += 100;
+      span.markStage(PrepareStage::ContractChecks);
+      ManualClocks::wall = 112; ManualClocks::cpu = 1014; ManualClocks::cycles += 4000;
+      span.markStage(PrepareStage::ClearOutputs);
+      ManualClocks::wall = 120; ManualClocks::cpu = 1020; ManualClocks::cycles += 2000;
+      span.markStage(PrepareStage::ContextCopy);
+      span.markCallbackStart();
+      ManualClocks::wall = 121; ManualClocks::cpu = 1021; ManualClocks::cycles += 1000;
+      span.markCallbackEnd();
+      ManualClocks::wall = 125; ManualClocks::cpu = 1025; ManualClocks::cycles += 3000;
+      span.finish(1024, false);
+    }
+    check(t.hostPrepareMs == 20.0, "substage case: hostPrepareMs is the aggregate span");
+    check(t.prepareStageSumMs == 20.0,
+          "prepareStageSumMs equals hostPrepareMs when all six substages ran");
+    check(t.stageDecodeMs == 3.0 && t.stagePendingParamsMs == 1.0 && t.stageApplyParamsMs == 1.0 &&
+              t.stageContractChecksMs == 3.0 && t.stageClearOutputsMs == 4.0 &&
+              t.stageContextCopyMs == 8.0,
+          "each substage wall time lands in its own field");
+    check(t.stageDecodeCpuMs == 3.0 && t.stageApplyParamsCpuMs == 5.0 &&
+              t.stageContextCopyCpuMs == 6.0,
+          "substage CPU-ms values are recorded per stage");
+    check(t.stageDecodeCycles == 3000 && t.stagePendingParamsCycles == 500 &&
+              t.stageApplyParamsCycles == 2500 && t.stageContractChecksCycles == 100 &&
+              t.stageClearOutputsCycles == 4000 && t.stageContextCopyCycles == 2000,
+          "substage cycle deltas are recorded as raw counts");
+    check(t.hostPrepareCycles == 12100 && t.pluginCallbackCycles == 1000 &&
+              t.hostCollectCycles == 3000 && t.instanceProcessCycles == 16100,
+          "aggregate cycle spans partition the instance cycle total");
+    check(t.cycleTimingSupported, "a working cycle clock is reported as supported");
+    check(t.cycleReadOverheadNs == 1234.5,
+          "the startup cycle-read overhead is carried through verbatim");
+    check(t.pluginCallbackMs == 1.0 && t.instanceProcessMs == 25.0,
+          "substages do not leak into the callback or the total");
+  }
+
+  {
+    // 11. Wall and cycles stay distinct: a stage whose wall clock runs 12 ms
+    // while the thread consumed almost no cycles (Case A shape: off-CPU) and
+    // a stage with 1 ms wall but millions of cycles (Case B shape: executed
+    // work) must both be reported faithfully, with no conversion between them.
+    ManualClocks::reset(0.0, 0.0, 0);
+    TimingClocks clocks = ManualClocks::timingClocks();
+    ProcessTimings t{};
+    {
+      ProcessSpanRecorder span(&t, clocks);
+      ManualClocks::wall = 12; ManualClocks::cycles = 10;
+      span.markStage(PrepareStage::Decode);
+      ManualClocks::wall = 13; ManualClocks::cycles += 6000000;
+      span.markStage(PrepareStage::PendingParams);
+      span.markStage(PrepareStage::ApplyParams);
+      span.markStage(PrepareStage::ContractChecks);
+      span.markStage(PrepareStage::ClearOutputs);
+      span.markStage(PrepareStage::ContextCopy);
+      span.markCallbackStart();
+      span.markCallbackEnd();
+      span.finish(1024, false);
+    }
+    check(t.stageDecodeMs == 12.0 && t.stageDecodeCycles == 10 && t.stageDecodeCpuMs == 0.0,
+          "Case A shape: high wall, negligible cycles, kept separate");
+    check(t.stagePendingParamsMs == 1.0 && t.stagePendingParamsCycles == 6000000,
+          "Case B shape: low wall, heavy cycles, kept separate");
+  }
+
+  {
+    // 12. An unavailable cycle clock reports unsupported with every cycle
+    // field left at the -1 sentinel; wall/cpu substages are unaffected and
+    // still partition their aggregate.
+    ManualClocks::reset(0.0, 0.0, 0);
+    ManualClocks::cyclesAvailable = false;
+    TimingClocks clocks = ManualClocks::timingClocks();
+    ProcessTimings t{};
+    {
+      ProcessSpanRecorder span(&t, clocks);
+      ManualClocks::wall = 4; ManualClocks::cpu = 2;
+      span.markStage(PrepareStage::Decode);
+      ManualClocks::wall = 9; ManualClocks::cpu = 5;
+      span.markStage(PrepareStage::PendingParams);
+      span.markStage(PrepareStage::ApplyParams);
+      span.markStage(PrepareStage::ContractChecks);
+      span.markStage(PrepareStage::ClearOutputs);
+      span.markStage(PrepareStage::ContextCopy);
+      span.markCallbackStart();
+      ManualClocks::wall = 10; ManualClocks::cpu = 6;
+      span.markCallbackEnd();
+      ManualClocks::wall = 11; ManualClocks::cpu = 7;
+      span.finish(1024, false);
+    }
+    check(!t.cycleTimingSupported, "an unavailable cycle clock is reported as unsupported");
+    check(t.instanceProcessCycles == -1 && t.hostPrepareCycles == -1 &&
+              t.pluginCallbackCycles == -1 && t.hostCollectCycles == -1 &&
+              t.stageDecodeCycles == -1 && t.stagePendingParamsCycles == -1,
+          "unsupported cycle fields stay -1 (not measured), never zero");
+    check(t.stageDecodeMs == 4.0 && t.hostPrepareMs == 9.0 && t.prepareStageSumMs == 9.0,
+          "wall substages still partition hostPrepareMs without a cycle clock");
+    check(t.cpuTimingSupported && t.stageDecodeCpuMs == 2.0,
+          "CPU-ms substages are unaffected by the missing cycle clock");
+  }
+
+  {
+    // 13. A cycle read failing MID-BLOCK (after two good reads) invalidates
+    // the block's cycle fields entirely - no partial partition - while the
+    // wall and CPU-ms evidence survives intact.
+    ManualClocks::reset(0.0, 0.0, 0);
+    ManualClocks::cyclesFailAfterCalls = 2;  // entry + Decode reads succeed
+    TimingClocks clocks = ManualClocks::timingClocks();
+    ProcessTimings t{};
+    {
+      ProcessSpanRecorder span(&t, clocks);
+      ManualClocks::wall = 3; ManualClocks::cpu = 1; ManualClocks::cycles = 300;
+      span.markStage(PrepareStage::Decode);
+      ManualClocks::wall = 6; ManualClocks::cpu = 2; ManualClocks::cycles = 900;
+      span.markStage(PrepareStage::PendingParams);
+      span.markStage(PrepareStage::ApplyParams);
+      span.markStage(PrepareStage::ContractChecks);
+      span.markStage(PrepareStage::ClearOutputs);
+      span.markStage(PrepareStage::ContextCopy);
+      span.markCallbackStart();
+      ManualClocks::wall = 7; ManualClocks::cpu = 3;
+      span.markCallbackEnd();
+      ManualClocks::wall = 8; ManualClocks::cpu = 4;
+      span.finish(1024, false);
+    }
+    check(!t.cycleTimingSupported, "a mid-block cycle-read failure marks cycles unsupported");
+    check(t.stageDecodeCycles == -1 && t.instanceProcessCycles == -1 &&
+              t.hostPrepareCycles == -1,
+          "no partial cycle partition is reported after a failed read");
+    check(t.stageDecodeMs == 3.0 && t.prepareStageSumMs == 6.0 && t.hostPrepareMs == 6.0,
+          "wall evidence survives a cycle-clock failure");
+  }
+
+  {
+    // 14. Substages marked but the callback never bracketed: like the
+    // aggregates, the substage fields stay unmeasured instead of reporting a
+    // partition of a span that was never closed.
+    ManualClocks::reset(0.0, 0.0, 0);
+    TimingClocks clocks = ManualClocks::timingClocks();
+    ProcessTimings t{};
+    {
+      ProcessSpanRecorder span(&t, clocks);
+      ManualClocks::wall = 5; ManualClocks::cpu = 2; ManualClocks::cycles = 700;
+      span.markStage(PrepareStage::Decode);
+      span.finish(1024, false);
+    }
+    check(t.instanceProcessMs == 5.0, "the instance total is still reported");
+    check(t.hostPrepareMs == -1 && t.stageDecodeMs == -1 && t.prepareStageSumMs == -1,
+          "unbracketed substages stay unmeasured (-1)");
+  }
+
+  {
+    // 15. The cycle-read overhead microbenchmark measures what a read costs
+    // and reports unavailable as -1, never as a fabricated zero.
+    CycleCostClocks::wall = 0;
+    TimingClocks costClocks{};
+    costClocks.wall = &CycleCostClocks::wallNow;
+    costClocks.cycles = &CycleCostClocks::cyclesNow;
+    const double overheadNs = measureCycleReadOverheadNs(1000, costClocks);
+    check(overheadNs > 1500.0 && overheadNs < 2500.0,
+          "overhead measurement: 1000 reads at 2 us each report ~2000 ns/read");
+    ManualClocks::reset(0.0, 0.0, 0);
+    ManualClocks::cyclesAvailable = false;
+    const double unavailableNs = measureCycleReadOverheadNs(100, ManualClocks::timingClocks());
+    check(unavailableNs == -1, "an unavailable cycle clock measures overhead as -1, not zero");
+    std::printf("process-timings: cycle read overhead = %.1f ns%s\n", overheadNs,
+                overheadNs < 0 ? " (unavailable)" : "");
   }
 
   if (failures == 0) {
