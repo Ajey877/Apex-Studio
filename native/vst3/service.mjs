@@ -24,6 +24,11 @@ export function maxVst3EffectLatencySamples(sampleRate) {
 export class Vst3Service {
   #executable;
   #roots;
+  // Detailed (substage/cycle) instrumentation opt-in for audio sessions this
+  // service opens. Set explicitly by the desktop main process from the
+  // diagnostic launch environment; absent/false for ordinary application
+  // use. Editor helpers are constructed without it on purpose.
+  #detailedTimings;
   #sessions = new Map();
   #pending = 0;
   #closed = false;
@@ -36,7 +41,10 @@ export class Vst3Service {
   // Editors whose helper died. Kept with their last reported parameter values so a
   // recovery record can still be produced; cleared when the renderer releases them.
   #retiredEditors = new Map();
-  constructor(executable, roots) { this.#executable = executable; this.#roots = roots; }
+  constructor(executable, roots, { detailedTimings = false } = {}) {
+    this.#executable = executable; this.#roots = roots;
+    this.#detailedTimings = Boolean(detailedTimings);
+  }
   setRoots(roots) { this.#roots = [...roots]; }
   get sessionCount() { return this.#sessions.size + this.#pending + this.#closing.size + (this.#editor ? 1 : 0) + this.#retiredEditors.size; }
   get editorSessionCount() { return this.#editor ? 1 : 0; }
@@ -89,7 +97,7 @@ export class Vst3Service {
     try {
       const pluginPath = await this.#authorize(instrument);
       if (this.#closed || this.#ownerTokens.get(owner) !== token) throw new Error('VST3 service/renderer closed during load');
-      client = new NativeVst3Client(this.#executable, { timeoutMs: 2000 });
+      client = new NativeVst3Client(this.#executable, { timeoutMs: 2000, detailedTimings: this.#detailedTimings });
       this.#loading.set(client, owner);
       const opened = await client.open({ ...instrument, path: pluginPath }, { sampleRate, mode, state: instrument.state, kind });
       if (this.#closed || this.#ownerTokens.get(owner) !== token) throw new Error('VST3 service/renderer closed during load');

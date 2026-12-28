@@ -42,7 +42,8 @@ import { buildCiAnnotation } from './lib/ciAnnotation.mjs';
 import { runRepetitions } from './lib/acceptanceRunLoop.mjs';
 import { captureFailureEvidence } from './lib/failureEvidence.mjs';
 import { coldStartFrom } from './lib/coldStartEvidence.mjs';
-import { failingRepetitionIndices, summarizeCpuObservations } from './lib/cpuObservation.mjs';
+import { failingRepetitionIndices, summarizeCpuObservations, summarizeCycleObservations,
+  summarizeColdStageMaxima, PREPARE_STAGE_FIELDS } from './lib/cpuObservation.mjs';
 import { writeLiveInputFixture } from './live-input-fixture.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -223,6 +224,13 @@ async function runOnce(runIndex, collector) {
     // Real native processing timings, without the built-in smoke entry's app.exit().
     APEX_SMOKE_TIMING_ONLY: '1',
     APEX_VST3_SMOKE_PLUGIN: mdaFixture,
+    // Detailed substage/cycle instrumentation, scoped explicitly rather than
+    // inherited by accident: '1' only when this script's own environment
+    // opted in (the nightly/manual workflow diagnostic step), '0' otherwise
+    // (ordinary launches and the five-run PR gate). The desktop main process
+    // reads exactly this variable; the helper additionally reports per block
+    // (helperDetailedTimingsEnabled) whether detail was actually measured.
+    APEX_VST3_DETAILED_TIMINGS: process.env.APEX_VST3_DETAILED_TIMINGS === '1' ? '1' : '0',
   };
   const args = ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
     `--use-file-for-fake-audio-capture=${fixture}`, '--autoplay-policy=no-user-gesture-required'];
@@ -832,6 +840,13 @@ if (process.env.GITHUB_ACTIONS) {
   const cpuObservation = summarizeCpuObservations(
     allRuns.filter(run => run.coldStart).flatMap(run => run.coldStart.blocks ?? []),
     { runsCounted: allRuns.filter(run => run.coldStart).length });
+  // Raw cycle classification and per-sequence substage maxima, over the same
+  // cold blocks. These are the distributions that separate "off-CPU" (Case A)
+  // from "executed host work" (Case B) in the cold window.
+  const allColdBlocks = allRuns.filter(run => run.coldStart).flatMap(run => run.coldStart.blocks ?? []);
+  const cycleObservation = summarizeCycleObservations(allColdBlocks,
+    { runsCounted: allRuns.filter(run => run.coldStart).length });
+  const coldStageMaxBySequence = summarizeColdStageMaxima(allColdBlocks);
   // Every repetition's verdict in a form that survives the annotation's size
   // budget: one character per repetition in run order, 'P' or 'F'. The verbose
   // `runs` list below is halved when it does not fit, which once left an
@@ -846,6 +861,15 @@ if (process.env.GITHUB_ACTIONS) {
     // failing repetition for a run that had eight.
     failingRepetitions: failingRepetitionIndices(perRepetitionVerdicts, aggregate),
     cpuObservation,
+    cycleObservation,
+    coldStageMaxBySequence: coldStageMaxBySequence.map(entry => ({
+      seq: entry.seq,
+      ...Object.fromEntries(PREPARE_STAGE_FIELDS.flatMap(stage => [
+        [`${stage.key}Ms`, r2(entry[`${stage.key}Ms`])],
+        [`${stage.key}CpuMs`, r2(entry[`${stage.key}CpuMs`])],
+        [`${stage.key}Cycles`, entry[`${stage.key}Cycles`]],
+      ])),
+    })),
     passed: aggregate.filter(row => row.st === 'PASS').length,
     failed: aggregate.filter(row => row.st !== 'PASS').length,
     tightestMarginMs: aggregate.reduce((worst, row) => (
@@ -879,6 +903,23 @@ if (process.env.GITHUB_ACTIONS) {
     // step: the smallest advance measured at helper startup, carried so a zero can
     // be read as below-resolution. It is not the clock's exact resolution.
     tick: block.helperCpuClockTickObserved ?? null, step: r2(block.helperCpuClockObservedStepMs),
+    // Preparation substages partitioning prep, in execution order
+    // (requestPrep, decode, pendingParams, applyParams, contractChecks,
+    // clearOutputs, contextCopy): stg = wall ms per stage (sums to
+    // stgSum ~= prep), stgCyc = raw thread cycles per stage, cyc = raw
+    // cycles for inst/prep/cb/coll. Cycles are counts, never milliseconds,
+    // and are never added to the *Ms fields. cycOk false means the cycle
+    // clock was unavailable/failed and every cycle value here is the -1
+    // "not measured" sentinel. det proves whether this block opted into
+    // detailed instrumentation at all: false (ordinary processing, five-run
+    // gate) means stg/stgCyc/cyc are unmeasured by choice, not by failure.
+    det: block.helperDetailedTimingsEnabled ?? null,
+    stg: PREPARE_STAGE_FIELDS.map(stage => r2(block[stage.ms])),
+    stgCyc: PREPARE_STAGE_FIELDS.map(stage => block[stage.cycles] ?? null),
+    cyc: [block.helperInstanceProcessCycles ?? null, block.helperHostPrepareCycles ?? null,
+      block.helperPluginCallbackCycles ?? null, block.helperHostCollectCycles ?? null],
+    cycOk: block.helperCycleSupported ?? null,
+    stgSum: r2(block.helperPrepareStageSumMs),
     acc: block.resultAccepted ?? null, rej: block.resultRejectionReasons ?? [],
     gen: block.runtimeGeneration ?? null,
     flush: block.helperProcessIsFlush ?? null,

@@ -312,6 +312,21 @@ test('a helper that reports no spans leaves them null instead of inventing them'
     assert.equal(timings.helperProcessFrames, null);
     assert.equal(timings.helperProcessIsFlush, null);
     assert.equal(timings.helperDecodeMs, null);
+    // The substage/cycle instrumentation is additive: a helper that predates it
+    // leaves every new field null too - null is "not measured", and a zero
+    // would falsely read as "the stage was free".
+    assert.equal(timings.helperCycleSupported, null);
+    assert.equal(timings.helperDetailedTimingsEnabled, null,
+      'an older helper never reporting the flag leaves it null, not false');
+    assert.equal(timings.helperInstanceProcessCycles, null);
+    assert.equal(timings.helperStageRequestPrepMs, null);
+    assert.equal(timings.helperStageRequestPrepCpuMs, null);
+    assert.equal(timings.helperStageRequestPrepCycles, null);
+    assert.equal(timings.helperStageDecodeMs, null);
+    assert.equal(timings.helperStageDecodeCycles, null);
+    assert.equal(timings.helperStageContextCopyCpuMs, null);
+    assert.equal(timings.helperPrepareStageSumMs, null);
+    assert.equal(timings.helperCycleReadOverheadNs, null);
     assert.equal(timings.pipeAndScheduleMs, null);
     assert.equal(typeof timings.helperRoundTripMs, 'number', 'the main-process span is still measured');
   } finally {
@@ -336,5 +351,134 @@ test('omitting the timings argument leaves the protocol path unchanged', async (
   } finally {
     await client.dispose();
     setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('substage and cycle fields pass through verbatim, never converted', async () => {
+  // The client must copy the helper's substage and raw-cycle fields exactly.
+  // Cycles in particular are counts: 123456789 must come back as 123456789,
+  // not as a millisecond figure derived from it by any assumed frequency.
+  setNativeHelperSpawnForTests(() => fakeHelper(request => {
+    if (request.command === 'open') return openResponse;
+    return { frames: request.frames,
+      helperInstanceProcessMs: 10, helperHostPrepareMs: 6,
+      helperPluginCallbackMs: 3, helperHostCollectMs: 1,
+      helperProcessFrames: request.frames, helperProcessIsFlush: false,
+      helperCycleSupported: true, helperDetailedTimingsEnabled: true,
+      helperInstanceProcessCycles: 48151623, helperHostPrepareCycles: 23456789,
+      helperPluginCallbackCycles: 1000000, helperHostCollectCycles: 7654321,
+      helperStageRequestPrepMs: 0.4, helperStageDecodeMs: 2.5, helperStagePendingParamsMs: 0.1,
+      helperStageApplyParamsMs: 0.2, helperStageContractChecksMs: 0.3,
+      helperStageClearOutputsMs: 1.4, helperStageContextCopyMs: 1.5,
+      helperStageRequestPrepCpuMs: 0.35, helperStageDecodeCpuMs: 2.25, helperStagePendingParamsCpuMs: 0.05,
+      helperStageApplyParamsCpuMs: 0.15, helperStageContractChecksCpuMs: 0.25,
+      helperStageClearOutputsCpuMs: 1.1, helperStageContextCopyCpuMs: 1.2,
+      helperStageRequestPrepCycles: 777, helperStageDecodeCycles: 123456789, helperStagePendingParamsCycles: 111,
+      helperStageApplyParamsCycles: 222, helperStageContractChecksCycles: 333,
+      helperStageClearOutputsCycles: 444, helperStageContextCopyCycles: 555,
+      helperPrepareStageSumMs: 5.7, helperCycleReadOverheadNs: 250,
+      helperRepliedAtMs: Date.now() };
+  }));
+  const client = new NativeVst3Client('/fake/apex-vst3-host.exe', { timeoutMs: 5000 });
+  try {
+    await client.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const timings = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
+    assert.equal(timings.helperCycleSupported, true);
+    assert.equal(timings.helperDetailedTimingsEnabled, true,
+      'the per-block opt-in proof passes through verbatim');
+    assert.equal(timings.helperStageRequestPrepMs, 0.4,
+      'request preparation is reported separately from decode');
+    assert.equal(timings.helperStageRequestPrepCpuMs, 0.35);
+    assert.equal(timings.helperStageRequestPrepCycles, 777);
+    assert.equal(timings.helperInstanceProcessCycles, 48151623);
+    assert.equal(timings.helperHostPrepareCycles, 23456789);
+    assert.equal(timings.helperStageDecodeMs, 2.5);
+    assert.equal(timings.helperStageDecodeCpuMs, 2.25);
+    assert.equal(timings.helperStageDecodeCycles, 123456789,
+      'raw cycles pass through as counts, never converted to milliseconds');
+    assert.equal(timings.helperStageContextCopyCycles, 555);
+    assert.equal(timings.helperPrepareStageSumMs, 5.7);
+    assert.equal(timings.helperCycleReadOverheadNs, 250);
+  } finally {
+    await client.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('detailed timings are per-request opt-in: sent only by an enabled client', async () => {
+  // Ordinary processing must never pay for substage/cycle measurement: a
+  // default client's process requests carry no detailedTimings field at all
+  // (absent = disabled, the backward-compatible helper default). Only a
+  // client explicitly constructed with detailedTimings:true sends it.
+  const seen = [];
+  setNativeHelperSpawnForTests(() => fakeHelper(request => {
+    seen.push(request);
+    return request.command === 'open' ? openResponse : { frames: request.frames };
+  }));
+  const ordinary = new NativeVst3Client('/fake/apex-vst3-host.exe', { timeoutMs: 5000 });
+  const enabled = new NativeVst3Client('/fake/apex-vst3-host.exe',
+    { timeoutMs: 5000, detailedTimings: true });
+  try {
+    await ordinary.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    await enabled.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    await ordinary.processAudio(1024, new Float32Array(2048), [], 120, {});
+    await enabled.processAudio(1024, new Float32Array(2048), [], 120, {});
+    await ordinary.process(1024, [], [], 120);
+    await enabled.process(1024, [], [], 120);
+    const processRequests = seen.filter(r => r.command === 'process');
+    assert.equal(processRequests.length, 4);
+    for (const request of processRequests.slice(0, 1).concat(processRequests[2])) {
+      assert.ok(!('detailedTimings' in request),
+        'an ordinary client must omit the opt-in field entirely');
+    }
+    for (const request of [processRequests[1], processRequests[3]]) {
+      assert.equal(request.detailedTimings, true,
+        'an explicitly enabled client must send the opt-in on audio and event paths');
+    }
+  } finally {
+    await ordinary.dispose();
+    await enabled.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('helper spawn env sets the detailed-timings opt-in explicitly, never ambient', async () => {
+  // The helper gates its STARTUP cycle calibration on this spawn env var, so
+  // it must be derived from the client's own opt-in flag - '1' or '0' -
+  // overriding whatever this process inherited. Ambient leakage in either
+  // direction would either tax ordinary helper startups with 1,001 cycle
+  // reads or silently disable a diagnostic session's calibration.
+  const spawnEnvs = [];
+  setNativeHelperSpawnForTests((command, args, options) => {
+    spawnEnvs.push(options?.env?.APEX_VST3_DETAILED_TIMINGS);
+    return fakeHelper(request => (request.command === 'open' ? openResponse
+      : { frames: request.frames, helperDetailedTimingsEnabled: request.detailedTimings === true }));
+  });
+  const ambientBefore = process.env.APEX_VST3_DETAILED_TIMINGS;
+  process.env.APEX_VST3_DETAILED_TIMINGS = '1';  // ambient ON must not enable an ordinary client
+  const ordinary = new NativeVst3Client('/fake/apex-vst3-host.exe', { timeoutMs: 5000 });
+  process.env.APEX_VST3_DETAILED_TIMINGS = '0';  // ambient OFF must not disable an enabled client
+  const enabled = new NativeVst3Client('/fake/apex-vst3-host.exe',
+    { timeoutMs: 5000, detailedTimings: true });
+  try {
+    assert.deepEqual(spawnEnvs, ['0', '1'],
+      'spawn env must carry the client flag explicitly in both directions');
+    await ordinary.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    await enabled.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const ordinaryTimings = {};
+    const enabledTimings = {};
+    await ordinary.processAudio(1024, new Float32Array(2048), [], 120, ordinaryTimings);
+    await enabled.processAudio(1024, new Float32Array(2048), [], 120, enabledTimings);
+    assert.equal(ordinaryTimings.helperDetailedTimingsEnabled, false,
+      'ordinary blocks report detailed instrumentation disabled, not null');
+    assert.equal(enabledTimings.helperDetailedTimingsEnabled, true,
+      'diagnostic blocks report detailed instrumentation enabled');
+  } finally {
+    await ordinary.dispose();
+    await enabled.dispose();
+    setNativeHelperSpawnForTests(null);
+    if (ambientBefore === undefined) delete process.env.APEX_VST3_DETAILED_TIMINGS;
+    else process.env.APEX_VST3_DETAILED_TIMINGS = ambientBefore;
   }
 });
