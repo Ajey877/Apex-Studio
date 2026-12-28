@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <map>
@@ -164,7 +165,9 @@ std::vector<float> decodePlanarAudio(const std::string& encoded, int frames) {
 static double g_apexObservedCpuStepMs = -1;
 // Measured cost of one QueryThreadCycleTime read, from the startup
 // microbenchmark in main(). Reported with every block's timings so the
-// instrumentation overhead is visible; -1 when no cycle clock is available.
+// instrumentation overhead is visible; -1 when no cycle clock is available
+// OR when detailed instrumentation was not opted into for this helper
+// session (the benchmark then never ran - no cycle reads at startup either).
 static double g_apexCycleReadOverheadNs = -1;
 
 class Instance {
@@ -806,12 +809,19 @@ int main(int argc, char** argv) {
                g_apexObservedCpuStepMs < 0 ? " (no tick observed: unknown)" : "");
   // Same treatment for the cycle clock's own read cost, measured once here so
   // the extra clock reads inside Instance::process() can be judged against
-  // the millisecond spans they instrument. -1 when no cycle clock exists.
-  g_apexCycleReadOverheadNs = measureCycleReadOverheadNs(1000);
+  // the millisecond spans they instrument. GATED on the detailed-timing
+  // opt-in the client sets explicitly at spawn ('1'/'0'): when disabled this
+  // benchmark issues no QueryThreadCycleTime reads at all and the overhead
+  // stays -1 (not measured), for ordinary sessions and the five-run gate
+  // alike. When enabled, -1 means the cycle clock itself is unavailable.
+  const bool detailedTimingsEnabled =
+      detailedTimingsOptedIn(std::getenv("APEX_VST3_DETAILED_TIMINGS"));
+  g_apexCycleReadOverheadNs = measureCycleReadOverheadIfEnabled(detailedTimingsEnabled, 1000);
   std::fprintf(stderr,
                "apex-vst3-host: thread-cycle read overhead %.1f ns%s\n",
                g_apexCycleReadOverheadNs,
-               g_apexCycleReadOverheadNs < 0 ? " (cycle clock unavailable)" : "");
+               !detailedTimingsEnabled ? " (detailed timings disabled: not measured)"
+                   : g_apexCycleReadOverheadNs < 0 ? " (cycle clock unavailable)" : "");
   PlugProvider::setErrorStream(&std::cerr);
   // stdout and stderr are diagnostic streams. Plug-in debug output on either
   // is drained by the parent and can never be interpreted as a response or a

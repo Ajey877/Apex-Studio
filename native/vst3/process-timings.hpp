@@ -78,6 +78,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 
 #if defined(_WIN32)
@@ -291,6 +292,27 @@ inline double measureCycleReadOverheadNs(int iterations = 1000, TimingClocks clo
   const double endMs = clocks.wall();
   (void)sink;
   return (endMs - startMs) * 1000000.0 / static_cast<double>(iterations);
+}
+
+// The detailed-instrumentation opt-in as spelled in the helper's spawn
+// environment: exactly "1" enables, anything else (including unset) is off.
+// The client sets this variable explicitly ('1'/'0') at spawn from the same
+// flag that governs its per-request detailedTimings field, so helper
+// startup never depends on ambient environment inheritance.
+inline bool detailedTimingsOptedIn(const char* envValue) {
+  return envValue != nullptr && std::strcmp(envValue, "1") == 0;
+}
+
+// The startup cycle-read calibration, gated on the same opt-in. When
+// detailed instrumentation is disabled this returns -1 WITHOUT issuing a
+// single cycle-clock read: ordinary helper startup must not pay for - or be
+// measured by - a diagnostic benchmark it never asked for, and -1 is the
+// "not measured" sentinel downstream (reported as null in evidence). When
+// enabled it is exactly measureCycleReadOverheadNs.
+inline double measureCycleReadOverheadIfEnabled(bool detailedEnabled, int iterations = 1000,
+                                                  TimingClocks clocks = {}) {
+  if (!detailedEnabled) return -1;
+  return measureCycleReadOverheadNs(iterations, clocks);
 }
 
 // The seven consecutive host-preparation substages, in the order Instance::

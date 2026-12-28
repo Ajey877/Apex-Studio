@@ -637,6 +637,32 @@ int main() {
           "stage sum excludes exactly the not-applicable interval (9 - 3 = 6)");
   }
 
+  {
+    // 18. The STARTUP cycle calibration is gated on the same opt-in as the
+    // per-block measurements: disabled (ordinary helper startup) it must
+    // issue zero cycle-clock reads and report -1 (not measured); enabled
+    // (diagnostic helper startup) it measures exactly as before. Case 16
+    // proves the disabled per-block path; cases 10/15 prove the enabled
+    // per-block and overhead paths. This case covers the startup benchmark
+    // itself, which used to run 1,001 reads on every helper start.
+    ManualClocks::reset(0.0, 0.0, 0);
+    TimingClocks clocks = ManualClocks::timingClocks();
+    const double disabledNs = measureCycleReadOverheadIfEnabled(false, 100, clocks);
+    check(disabledNs == -1 && ManualClocks::cyclesCalls == 0,
+          "disabled startup calibration performs no cycle-clock reads and reports -1");
+    check(detailedTimingsOptedIn("1") && !detailedTimingsOptedIn("0") &&
+              !detailedTimingsOptedIn("") && !detailedTimingsOptedIn("true") &&
+              !detailedTimingsOptedIn(nullptr),
+          "only the exact spawn-env value '1' opts into detailed timings");
+    CycleCostClocks::wall = 0;
+    TimingClocks costClocks{};
+    costClocks.wall = &CycleCostClocks::wallNow;
+    costClocks.cycles = &CycleCostClocks::cyclesNow;
+    const double enabledNs = measureCycleReadOverheadIfEnabled(true, 1000, costClocks);
+    check(enabledNs > 1500.0 && enabledNs < 2500.0,
+          "enabled startup calibration still measures the cycle-read cost");
+  }
+
   if (failures == 0) {
     std::printf("process-timings: all checks passed\n");
     return 0;

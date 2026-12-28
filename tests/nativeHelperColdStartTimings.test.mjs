@@ -442,3 +442,43 @@ test('detailed timings are per-request opt-in: sent only by an enabled client', 
     setNativeHelperSpawnForTests(null);
   }
 });
+
+test('helper spawn env sets the detailed-timings opt-in explicitly, never ambient', async () => {
+  // The helper gates its STARTUP cycle calibration on this spawn env var, so
+  // it must be derived from the client's own opt-in flag - '1' or '0' -
+  // overriding whatever this process inherited. Ambient leakage in either
+  // direction would either tax ordinary helper startups with 1,001 cycle
+  // reads or silently disable a diagnostic session's calibration.
+  const spawnEnvs = [];
+  setNativeHelperSpawnForTests((command, args, options) => {
+    spawnEnvs.push(options?.env?.APEX_VST3_DETAILED_TIMINGS);
+    return fakeHelper(request => (request.command === 'open' ? openResponse
+      : { frames: request.frames, helperDetailedTimingsEnabled: request.detailedTimings === true }));
+  });
+  const ambientBefore = process.env.APEX_VST3_DETAILED_TIMINGS;
+  process.env.APEX_VST3_DETAILED_TIMINGS = '1';  // ambient ON must not enable an ordinary client
+  const ordinary = new NativeVst3Client('/fake/apex-vst3-host.exe', { timeoutMs: 5000 });
+  process.env.APEX_VST3_DETAILED_TIMINGS = '0';  // ambient OFF must not disable an enabled client
+  const enabled = new NativeVst3Client('/fake/apex-vst3-host.exe',
+    { timeoutMs: 5000, detailedTimings: true });
+  try {
+    assert.deepEqual(spawnEnvs, ['0', '1'],
+      'spawn env must carry the client flag explicitly in both directions');
+    await ordinary.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    await enabled.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const ordinaryTimings = {};
+    const enabledTimings = {};
+    await ordinary.processAudio(1024, new Float32Array(2048), [], 120, ordinaryTimings);
+    await enabled.processAudio(1024, new Float32Array(2048), [], 120, enabledTimings);
+    assert.equal(ordinaryTimings.helperDetailedTimingsEnabled, false,
+      'ordinary blocks report detailed instrumentation disabled, not null');
+    assert.equal(enabledTimings.helperDetailedTimingsEnabled, true,
+      'diagnostic blocks report detailed instrumentation enabled');
+  } finally {
+    await ordinary.dispose();
+    await enabled.dispose();
+    setNativeHelperSpawnForTests(null);
+    if (ambientBefore === undefined) delete process.env.APEX_VST3_DETAILED_TIMINGS;
+    else process.env.APEX_VST3_DETAILED_TIMINGS = ambientBefore;
+  }
+});

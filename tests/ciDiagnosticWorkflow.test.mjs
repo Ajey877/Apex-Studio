@@ -255,6 +255,26 @@ test('detailed instrumentation is opted into only by the diagnostic step, and pr
     /message\.detailedTimings = true/,
     'the client must send the per-request opt-in field (helper defaults absent = disabled)',
   );
+  assert.match(
+    read('native/vst3/client.mjs'),
+    /APEX_VST3_DETAILED_TIMINGS: this\.#detailedTimings \? '1' : '0'/,
+    'the client must set the helper spawn env explicitly in both directions',
+  );
+  const host = read('native/vst3/host.cpp');
+  assert.match(
+    host,
+    /measureCycleReadOverheadIfEnabled\(detailedTimingsEnabled, 1000\)/,
+    'helper startup must use the gated calibration, not the unconditional benchmark',
+  );
+  assert.match(
+    host,
+    /detailedTimingsOptedIn\(std::getenv\("APEX_VST3_DETAILED_TIMINGS"\)\)/,
+    'helper startup must read the explicit spawn opt-in',
+  );
+  assert.ok(
+    !/g_apexCycleReadOverheadNs = measureCycleReadOverheadNs\(1000\)/.test(host),
+    'the unconditional startup benchmark must not remain in host main()',
+  );
 });
 
 test('no repetition is retried: the diagnostic never lowers or repeats a run count', () => {

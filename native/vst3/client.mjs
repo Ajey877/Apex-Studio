@@ -114,6 +114,12 @@ export class NativeVst3Client {
     // to what it starts, so such a helper cannot answer in any case.
     this.#child = spawnNativeHelper(executable, batch ? [] : [`--protocol-fd=${PROTOCOL_FD}`], {
       stdio: ['pipe', 'pipe', 'pipe', 'pipe'], windowsHide: true, shell: batch,
+      // The detailed-timing opt-in reaches the helper explicitly at spawn:
+      // '1'/'0' from this client's own flag, overriding whatever this
+      // process inherited. The helper gates its startup cycle-read
+      // calibration on it (zero QueryThreadCycleTime reads when '0'), and
+      // the same flag governs the per-request detailedTimings field.
+      env: { ...process.env, APEX_VST3_DETAILED_TIMINGS: this.#detailedTimings ? '1' : '0' },
     });
     this.#pid = this.#child.pid ?? null;
     this.#lifecycle.spawnedAtMs = performance.now();
