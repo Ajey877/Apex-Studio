@@ -482,3 +482,139 @@ test('helper spawn env sets the detailed-timings opt-in explicitly, never ambien
     else process.env.APEX_VST3_DETAILED_TIMINGS = ambientBefore;
   }
 });
+
+test('input-path decomposition attributes long pre-character and long assembly time separately', async () => {
+  // The stub plays the helper: it reports first-character-CONSUMED and
+  // line-complete stamps (epoch, this process) plus monotonic assembly.
+  // The response is delayed so the parent write callback has certainly
+  // dispatched before derivation runs. Two shapes must land on different
+  // legs: a long wait before first-character consumption vs a long
+  // assembly after it - conflating them is the defect this instrumentation
+  // exists to remove.
+  let mode = 'long-pre-character';
+  setNativeHelperSpawnForTests(() => fakeHelper(async request => {
+    if (request.command === 'open') return openResponse;
+    await sleep(50);
+    const now = Date.now();
+    const firstChar = mode === 'long-pre-character' ? now + 4000 : now + 2;
+    return { frames: request.frames,
+      helperRequestLineReadAtMs: firstChar + 9.5,
+      helperFirstCharConsumedAtEpochMs: firstChar,
+      helperLineAssemblyMs: 9.5,
+      helperRepliedAtMs: Date.now() };
+  }));
+  const client = new NativeVst3Client('/fake/apex-vst3-host.exe',
+    { timeoutMs: 5000, detailedTimings: true });
+  try {
+    await client.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const timings = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
+    // Parent-side write measurements exist only in enabled mode.
+    assert.equal(typeof timings.parentWriteCallMs, 'number');
+    assert.ok(timings.parentWriteCallMs >= 0,
+      'write-call duration is measured on one monotonic clock, never negative');
+    assert.equal(typeof timings.writeReturnedBuffered, 'boolean',
+      'stdin.write() return is recorded as a backpressure indicator');
+    assert.equal(typeof timings.writeCallbackDispatchedAtMs, 'number',
+      'async write-callback dispatch is stamped');
+    // Long pre-character: the wait lands on write-to-first-character, the
+    // 9.5 ms assembly stays on its own leg, and together they account for
+    // the unchanged pipeAndScheduleMs total (epoch tolerance).
+    assert.ok(timings.helperWriteToFirstCharMs > 3000,
+      `long pre-character wait must attribute to write-to-first-character, got ${timings.helperWriteToFirstCharMs}`);
+    assert.equal(timings.helperLineAssemblyMs, 9.5,
+      'long assembly stays on the assembly leg, verbatim');
+    const accounted = timings.helperWriteToFirstCharMs + timings.helperLineAssemblyMs;
+    assert.ok(Math.abs(accounted - timings.pipeAndScheduleMs) < 500,
+      `legs must approximately partition pipeAndScheduleMs (${accounted} vs ${timings.pipeAndScheduleMs})`);
+    // Callback dispatched (during the stub delay) before the fabricated
+    // first-character consumption: valid ordering, positive interval.
+    assert.equal(timings.writeCallbackBeforeFirstChar, true);
+    assert.ok(timings.helperCallbackToFirstCharMs > 3000,
+      'callback-to-first-character interval is recorded when ordering is valid');
+
+    mode = 'long-assembly';
+    const timings2 = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings2);
+    assert.ok(timings2.helperWriteToFirstCharMs >= 0 && timings2.helperWriteToFirstCharMs < 2000,
+      `short pre-character wait must not absorb the assembly time, got ${timings2.helperWriteToFirstCharMs}`);
+    assert.equal(timings2.helperLineAssemblyMs, 9.5);
+    assert.ok(timings2.helperRequestLineReadAtMs > timings2.helperFirstCharConsumedAtEpochMs,
+      'complete-line stamp is ordered after first-character consumption');
+  } finally {
+    await client.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('write callback dispatched after first-character consumption leaves the interval null', async () => {
+  // Node's write callback is asynchronous dispatch, not a pipe-flush
+  // timestamp: when it fires after the helper consumed the first
+  // character, no callback-to-first-character interval may be fabricated
+  // (and never clamped to zero). The ordering is recorded as a boolean.
+  setNativeHelperSpawnForTests(() => fakeHelper(async request => {
+    if (request.command === 'open') return openResponse;
+    await sleep(50);
+    const firstChar = Date.now() - 4000;  // consumed long before any callback could dispatch
+    return { frames: request.frames,
+      helperRequestLineReadAtMs: firstChar + 9.5,
+      helperFirstCharConsumedAtEpochMs: firstChar,
+      helperLineAssemblyMs: 9.5,
+      helperRepliedAtMs: Date.now() };
+  }));
+  const client = new NativeVst3Client('/fake/apex-vst3-host.exe',
+    { timeoutMs: 5000, detailedTimings: true });
+  try {
+    await client.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const timings = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
+    assert.equal(timings.writeCallbackBeforeFirstChar, false,
+      'callback-after-consumption ordering is recorded explicitly');
+    assert.equal(timings.helperCallbackToFirstCharMs, null,
+      'no negative or clamped-zero callback interval is fabricated');
+    assert.equal(timings.helperWriteToFirstCharMs, null,
+      'first-character before the pre-write stamp is invalid ordering, left null');
+    assert.equal(timings.helperLineAssemblyMs, 9.5,
+      'the monotonic assembly leg is unaffected by epoch ordering');
+    assert.equal(timings.helperFirstCharConsumedAtEpochMs < timings.helperRequestLineReadAtMs, true);
+  } finally {
+    await client.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('disabled clients produce null input-path fields and take no new write-path stamps', async () => {
+  // Ordinary/five-run path: the real helper sends no first-character
+  // fields unless detailedTimings was requested (emulated here), and the
+  // client must not stamp write-call/callback measurements either. The
+  // pre-existing pipeAndScheduleMs derivation is retained unchanged.
+  setNativeHelperSpawnForTests(() => fakeHelper(async request => {
+    if (request.command === 'open') return openResponse;
+    await sleep(20);
+    const response = { frames: request.frames, helperRequestLineReadAtMs: Date.now() };
+    if (request.detailedTimings === true) {
+      response.helperFirstCharConsumedAtEpochMs = Date.now();
+      response.helperLineAssemblyMs = 1.25;
+    }
+    return response;
+  }));
+  const client = new NativeVst3Client('/fake/apex-vst3-host.exe', { timeoutMs: 5000 });
+  try {
+    await client.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const timings = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
+    for (const field of ['helperFirstCharConsumedAtEpochMs', 'helperLineAssemblyMs',
+      'helperWriteToFirstCharMs', 'parentWriteCallMs', 'writeReturnedAtMs',
+      'writeReturnedBuffered', 'writeCallbackDispatchedAtMs',
+      'helperCallbackToFirstCharMs', 'writeCallbackBeforeFirstChar']) {
+      assert.equal(timings[field], null, `${field} must stay null when detailed timings are off`);
+    }
+    assert.equal(typeof timings.pipeAndScheduleMs, 'number',
+      'the pre-existing pipeAndScheduleMs derivation is unchanged');
+    assert.equal(typeof timings.writeAtEpochMs, 'number',
+      'the pre-existing pre-write stamp is retained unchanged');
+  } finally {
+    await client.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});

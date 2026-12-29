@@ -184,6 +184,39 @@ export class NativeVst3Client {
                 result.helperRequestLineReadAtMs - pending.timings.writeAtEpochMs;
             }
           }
+          // Input-path decomposition (detailed opt-in; the helper sends
+          // these only then). helperLineAssemblyMs arrives as a helper-
+          // monotonic duration via the numeric passthrough below. The
+          // write-to-first-character interval is cross-process epoch
+          // arithmetic like pipeAndScheduleMs above (same machine; a clock
+          // step can invalidate the ordering, in which case it stays null
+          // rather than a negative or clamped-zero duration). Together
+          // with helperLineAssemblyMs it should approximately account for
+          // pipeAndScheduleMs. The callback interval is an approximate,
+          // possibly lower-bound observation only: Node's write callback
+          // dispatch is asynchronous, so it is used solely when it was
+          // dispatched before first-character consumption; when it fired
+          // afterwards the ordering bool records that and the interval
+          // stays null. The write callback is never a partition boundary
+          // and nothing here separates OS pipe-copy from helper wakeup.
+          if (typeof result.helperFirstCharConsumedAtEpochMs === 'number') {
+            pending.timings.helperFirstCharConsumedAtEpochMs =
+              result.helperFirstCharConsumedAtEpochMs;
+            if (typeof pending.timings.writeAtEpochMs === 'number'
+              && result.helperFirstCharConsumedAtEpochMs >= pending.timings.writeAtEpochMs) {
+              pending.timings.helperWriteToFirstCharMs =
+                result.helperFirstCharConsumedAtEpochMs - pending.timings.writeAtEpochMs;
+            }
+            if (typeof pending.timings.writeCallbackDispatchedAtMs === 'number') {
+              const callbackEpochMs =
+                performance.timeOrigin + pending.timings.writeCallbackDispatchedAtMs;
+              pending.timings.writeCallbackBeforeFirstChar =
+                callbackEpochMs <= result.helperFirstCharConsumedAtEpochMs;
+              pending.timings.helperCallbackToFirstCharMs =
+                pending.timings.writeCallbackBeforeFirstChar
+                  ? result.helperFirstCharConsumedAtEpochMs - callbackEpochMs : null;
+            }
+          }
           if (typeof result.helperDecodeMs === 'number') pending.timings.helperDecodeMs = result.helperDecodeMs;
           // The helper now splits its own per-block work into host preparation, the
           // plug-in callback and host output collection. `helperInstanceProcessMs`
@@ -222,6 +255,9 @@ export class NativeVst3Client {
             'helperStageClearOutputsCpuMs', 'helperStageContextCopyCpuMs',
             'helperPrepareStageSumMs',
             // Startup-measured cost of one cycle-clock read (ns), for scale.
+            // Helper-monotonic line assembly (first character consumed to
+            // complete line), detailed sessions only.
+            'helperLineAssemblyMs',
             'helperCycleReadOverheadNs']) {
             if (typeof result[field] === 'number') pending.timings[field] = result[field];
           }
@@ -290,6 +326,14 @@ export class NativeVst3Client {
       stamp.frameParseMs = null; stamp.helperRoundTripMs = null; stamp.queueWaitMs = null;
       stamp.pipeAndScheduleMs = null; stamp.helperDecodeMs = null; stamp.writeAtEpochMs = null;
       stamp.helperRequestLineReadAtMs = null;
+      // Input-path decomposition (detailed opt-in only; null otherwise).
+      // When detailed instrumentation is off these stay null and no extra
+      // timestamps are taken on the write path.
+      stamp.helperFirstCharConsumedAtEpochMs = null; stamp.helperLineAssemblyMs = null;
+      stamp.helperWriteToFirstCharMs = null; stamp.parentWriteCallMs = null;
+      stamp.writeReturnedAtMs = null; stamp.writeReturnedBuffered = null;
+      stamp.writeCallbackDispatchedAtMs = null; stamp.helperCallbackToFirstCharMs = null;
+      stamp.writeCallbackBeforeFirstChar = null;
       // Absent helper fields stay null rather than becoming 0: a fabricated zero
       // would read as "the plug-in callback was instant" instead of "not measured".
       stamp.helperInstanceProcessMs = null; stamp.helperHostPrepareMs = null;
@@ -347,7 +391,27 @@ export class NativeVst3Client {
           stamp.writeAtEpochMs = performance.timeOrigin + writtenAtMs;
           stamp.queueWaitMs = writtenAtMs - stamp.queuedAtMs;
         }
-        this.#child.stdin.write(text, error => { if (error) this.#pipeFailed(error); });
+        // Detailed input-path measurements (opt-in sessions only). The
+        // synchronous return time minus the pre-write stamp is the parent
+        // write() call's own duration on this monotonic clock; the boolean
+        // return is only a backpressure indicator (true = chunk still
+        // buffered in the stream), NOT proof of OS delivery. The callback
+        // fires asynchronously when Node dispatches it, which is neither
+        // the exact physical pipe-flush instant nor a partition boundary:
+        // it is recorded below purely as a diagnostic observation, and the
+        // callback-to-first-character interval is derived from it only
+        // when its ordering against first-character consumption is valid.
+        const writeBuffered = this.#child.stdin.write(text, error => {
+          if (stamp && this.#detailedTimings) {
+            stamp.writeCallbackDispatchedAtMs = performance.now();
+          }
+          if (error) this.#pipeFailed(error);
+        });
+        if (stamp && this.#detailedTimings) {
+          stamp.writeReturnedAtMs = performance.now();
+          stamp.parentWriteCallMs = stamp.writeReturnedAtMs - writtenAtMs;
+          stamp.writeReturnedBuffered = writeBuffered;
+        }
       });
     }).finally(() => { this.#queued--; });
     this.#tail = operation.catch(() => {});

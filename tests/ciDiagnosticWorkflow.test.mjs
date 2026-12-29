@@ -275,6 +275,37 @@ test('detailed instrumentation is opted into only by the diagnostic step, and pr
     !/g_apexCycleReadOverheadNs = measureCycleReadOverheadNs\(1000\)/.test(host),
     'the unconditional startup benchmark must not remain in host main()',
   );
+  // Input-path decomposition: first-character-CONSUMED stamps in the helper
+  // byte loop are gated on the same spawn opt-in, and the parent write-call
+  // / callback measurements are gated on the client opt-in. The five-run
+  // gate (no opt-in anywhere) therefore takes no new stamps and reports
+  // nulls, while the nightly diagnostic records the split.
+  assert.match(
+    host,
+    /detailedTimingsEnabled && !firstCharConsumedMonoMs\.has_value\(\)/,
+    'first-character stamps must be gated on the detailed opt-in',
+  );
+  assert.match(
+    host,
+    /helperFirstCharConsumedAtEpochMs[\s\S]*helperLineAssemblyMs/,
+    'the process reply must carry the first-character and assembly fields',
+  );
+  const client = read('native/vst3/client.mjs');
+  assert.match(
+    client,
+    /stamp\.parentWriteCallMs = stamp\.writeReturnedAtMs - writtenAtMs/,
+    'parent write-call duration must derive from one monotonic clock',
+  );
+  assert.match(
+    client,
+    /stamp\.writeCallbackDispatchedAtMs = performance\.now\(\)/,
+    'write-callback dispatch must be stamped only in the callback',
+  );
+  assert.match(
+    client,
+    /writeCallbackBeforeFirstChar/,
+    'callback ordering vs first-character consumption must be recorded, never clamped',
+  );
 });
 
 test('no repetition is retried: the diagnostic never lowers or repeats a run count', () => {

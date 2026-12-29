@@ -212,3 +212,32 @@ fix.
 * `physicalHardware: NOT_VERIFIED` — no physical audio hardware was exercised. All
   of this is Chromium fake-device and packaged-application evidence; no claim is made
   about real hardware behaviour or reliability.
+
+## 9. Input-path interval decomposition (2026-12-29 follow-up)
+
+Scheduled run `52489030964` (59/60 passed; repetition 35, sequence 1)
+missed with `helperPipeAndScheduleMs` at 12.404 ms of a 14.549 ms helper
+round trip, while helper-internal work stayed near its steady range. That
+leg historically merged several intervals this section now separates —
+measurement only, detailed diagnostic sessions only (spawn-env opt-in;
+null on ordinary processing and the five-run gate):
+
+| interval | field | clock domain | boundary definition |
+| --- | --- | --- | --- |
+| parent write call | `parentWriteCallMs` | parent `performance.now()` | pre-write stamp → `stdin.write()` synchronous return. The boolean return is recorded (`writeReturnedBuffered`) as a backpressure indicator only — true means the chunk was still buffered in the stream, not proof of OS delivery. |
+| pre-write → first character consumed | `helperWriteToFirstCharMs` | cross-process epoch (parent `timeOrigin + performance.now()` vs helper `system_clock`) | pre-write stamp → helper loop's first successful `std::cin.get()` of a payload character. **Consumption by the helper loop, not physical pipe arrival**: stdio may have buffered the byte earlier. Subject to same-machine epoch-clock limits (steps/skew); invalid ordering stays null, never clamped. |
+| line assembly | `helperLineAssemblyMs` | helper `steady_clock` (monotonic) | first consumed payload character → complete line read (existing line-complete monotonic stamp). |
+| write callback → first character | `helperCallbackToFirstCharMs` | cross-process epoch, approximate | Node's writable callback fires **asynchronously** at dispatch, so this is a diagnostic observation and possible lower bound — never an exact pipe-flush time and never a partition component. Recorded only when callback dispatch preceded first-character consumption (`writeCallbackBeforeFirstChar`); otherwise null with the ordering recorded. |
+
+`helperWriteToFirstCharMs + helperLineAssemblyMs` should approximately
+account for the unchanged `helperPipeAndScheduleMs` (pre-write stamp →
+complete-line epoch stamp), subject to the epoch limitations above.
+`helperDecodeMs` remains what it always was — JSON parse + command
+routing on the helper monotonic clock — not audio decoding.
+
+Still **not** separated: OS pipe-copy time versus helper scheduling/wakeup
+time inside the pre-first-character interval. No in-process timestamp can
+split those; do not read the new legs as doing so. Buffered-stream
+semantics apply throughout: Node `write()` may queue, and the helper's
+`std::cin` may return bytes from its stdio buffer earlier than the loop
+consumes them — which is precisely why the boundary is named consumption.
