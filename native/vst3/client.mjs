@@ -197,7 +197,14 @@ export class NativeVst3Client {
           // dispatch is asynchronous, so it is used solely when it was
           // dispatched before first-character consumption; when it fired
           // afterwards the ordering bool records that and the interval
-          // stays null. The write callback is never a partition boundary
+          // stays null. When the callback had not dispatched at all
+          // before this response was handled, writeCallbackDispatchedAtMs
+          // is still null here, so the bool and interval also stay null:
+          // that means the ordering was NOT OBSERVED, deliberately
+          // distinct from a measured false, and no ordering is inferred
+          // (a later dispatch cannot mutate this settled record - see
+          // the pending-identity guard on the write path). The write
+          // callback is never a partition boundary
           // and nothing here separates OS pipe-copy from helper wakeup.
           if (typeof result.helperFirstCharConsumedAtEpochMs === 'number') {
             pending.timings.helperFirstCharConsumedAtEpochMs =
@@ -331,7 +338,7 @@ export class NativeVst3Client {
       // timestamps are taken on the write path.
       stamp.helperFirstCharConsumedAtEpochMs = null; stamp.helperLineAssemblyMs = null;
       stamp.helperWriteToFirstCharMs = null; stamp.parentWriteCallMs = null;
-      stamp.writeReturnedAtMs = null; stamp.writeReturnedBuffered = null;
+      stamp.writeReturnedAtMs = null; stamp.writeCanContinue = null;
       stamp.writeCallbackDispatchedAtMs = null; stamp.helperCallbackToFirstCharMs = null;
       stamp.writeCallbackBeforeFirstChar = null;
       // Absent helper fields stay null rather than becoming 0: a fabricated zero
@@ -393,16 +400,30 @@ export class NativeVst3Client {
         }
         // Detailed input-path measurements (opt-in sessions only). The
         // synchronous return time minus the pre-write stamp is the parent
-        // write() call's own duration on this monotonic clock; the boolean
-        // return is only a backpressure indicator (true = chunk still
-        // buffered in the stream), NOT proof of OS delivery. The callback
-        // fires asynchronously when Node dispatches it, which is neither
-        // the exact physical pipe-flush instant nor a partition boundary:
-        // it is recorded below purely as a diagnostic observation, and the
-        // callback-to-first-character interval is derived from it only
-        // when its ordering against first-character consumption is valid.
-        const writeBuffered = this.#child.stdin.write(text, error => {
-          if (stamp && this.#detailedTimings) {
+        // write() call's own duration on this monotonic clock. The raw
+        // boolean return is recorded verbatim as writeCanContinue: Node
+        // returns true when the internal buffer stays below the
+        // high-water mark after admitting the chunk (the caller may keep
+        // writing) and false on backpressure (the caller should wait for
+        // 'drain'). NEITHER value proves physical delivery, flushing, or
+        // whether this chunk remains buffered, and neither is ever used
+        // as a delivery or pipe-arrival timestamp.
+        //
+        // The write callback fires asynchronously at Node's dispatch
+        // time: neither the exact physical pipe-flush instant nor a
+        // partition boundary. It is stamped only while this request is
+        // still in flight (pending identity), so the record handed to
+        // the caller is fixed at response handling. If the callback has
+        // not dispatched by then, writeCallbackDispatchedAtMs - and
+        // hence the ordering bool and callback interval derived from it -
+        // stay null, meaning NOT OBSERVED: no ordering is inferred. The
+        // audio request never waits for the callback, and a late dispatch
+        // does not mutate the settled record (its error handling below is
+        // unaffected). The callback-to-first-character interval is
+        // derived only when dispatch was observed before consumption.
+        const pending = this.#pending;
+        const writeCanContinue = this.#child.stdin.write(text, error => {
+          if (stamp && this.#detailedTimings && this.#pending === pending) {
             stamp.writeCallbackDispatchedAtMs = performance.now();
           }
           if (error) this.#pipeFailed(error);
@@ -410,7 +431,7 @@ export class NativeVst3Client {
         if (stamp && this.#detailedTimings) {
           stamp.writeReturnedAtMs = performance.now();
           stamp.parentWriteCallMs = stamp.writeReturnedAtMs - writtenAtMs;
-          stamp.writeReturnedBuffered = writeBuffered;
+          stamp.writeCanContinue = writeCanContinue;
         }
       });
     }).finally(() => { this.#queued--; });

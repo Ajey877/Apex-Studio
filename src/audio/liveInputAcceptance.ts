@@ -376,14 +376,17 @@ interface NativeProcessRecord {
   // Input-path decomposition, detailed diagnostic sessions only (null
   // otherwise): first character CONSUMED by the helper loop (not physical
   // pipe arrival), helper-monotonic line assembly, parent write-call
-  // duration, write() backpressure boolean, async write-callback dispatch
-  // stamp, and the approximate callback-to-first-character interval (null
-  // when callback dispatched after first-character consumption).
+  // duration, the raw stdin.write() return (writeCanContinue: true = may
+  // continue writing, false = backpressure; proves nothing about delivery
+  // or this chunk's buffering), async write-callback dispatch stamp, and
+  // the approximate callback-to-first-character interval (null when the
+  // callback dispatched after consumption, or had not yet been observed
+  // when the response was handled - see writeCallbackBeforeFirstChar).
   helperFirstCharConsumedAtEpochMs?: number | null;
   helperLineAssemblyMs?: number | null;
   helperWriteToFirstCharMs?: number | null;
   parentWriteCallMs?: number | null;
-  writeReturnedBuffered?: boolean | null;
+  writeCanContinue?: boolean | null;
   writeCallbackDispatchedAtMs?: number | null;
   helperCallbackToFirstCharMs?: number | null;
   writeCallbackBeforeFirstChar?: boolean | null;
@@ -659,8 +662,8 @@ export async function measureNativeVst3MonitoringCoexistence(engine: typeof audi
       helperLineAssemblyMs: num(record.helperLineAssemblyMs),
       helperWriteToFirstCharMs: num(record.helperWriteToFirstCharMs),
       parentWriteCallMs: num(record.parentWriteCallMs),
-      writeReturnedBuffered: typeof record.writeReturnedBuffered === 'boolean'
-        ? record.writeReturnedBuffered : null,
+      writeCanContinue: typeof record.writeCanContinue === 'boolean'
+        ? record.writeCanContinue : null,
       writeCallbackDispatchedAtMs: num(record.writeCallbackDispatchedAtMs),
       helperCallbackToFirstCharMs: num(record.helperCallbackToFirstCharMs),
       writeCallbackBeforeFirstChar: typeof record.writeCallbackBeforeFirstChar === 'boolean'

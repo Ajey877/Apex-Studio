@@ -33,10 +33,14 @@ function frame(json, pcm = Buffer.alloc(0)) {
  * chosen stage. Like the real helper it answers on the dedicated protocol pipe
  * (the fourth stdio entry); stdout and stderr carry diagnostics only.
  */
-function fakeHelper(handler) {
+function fakeHelper(handler, { stdinHighWaterMark } = {}) {
   const child = new EventEmitter();
   child.pid = 4242;
-  child.stdin = new PassThrough();
+  // Optional writable high-water mark so a test can force the raw
+  // stdin.write() return value: 1 makes write() return false
+  // (backpressure); a huge value guarantees true (may continue).
+  child.stdin = new PassThrough(stdinHighWaterMark === undefined
+    ? undefined : { highWaterMark: stdinHighWaterMark });
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.protocol = new PassThrough();
@@ -513,8 +517,8 @@ test('input-path decomposition attributes long pre-character and long assembly t
     assert.equal(typeof timings.parentWriteCallMs, 'number');
     assert.ok(timings.parentWriteCallMs >= 0,
       'write-call duration is measured on one monotonic clock, never negative');
-    assert.equal(typeof timings.writeReturnedBuffered, 'boolean',
-      'stdin.write() return is recorded as a backpressure indicator');
+    assert.equal(typeof timings.writeCanContinue, 'boolean',
+      'the raw stdin.write() return is recorded verbatim as writeCanContinue');
     assert.equal(typeof timings.writeCallbackDispatchedAtMs, 'number',
       'async write-callback dispatch is stamped');
     // Long pre-character: the wait lands on write-to-first-character, the
@@ -605,7 +609,7 @@ test('disabled clients produce null input-path fields and take no new write-path
     await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
     for (const field of ['helperFirstCharConsumedAtEpochMs', 'helperLineAssemblyMs',
       'helperWriteToFirstCharMs', 'parentWriteCallMs', 'writeReturnedAtMs',
-      'writeReturnedBuffered', 'writeCallbackDispatchedAtMs',
+      'writeCanContinue', 'writeCallbackDispatchedAtMs',
       'helperCallbackToFirstCharMs', 'writeCallbackBeforeFirstChar']) {
       assert.equal(timings[field], null, `${field} must stay null when detailed timings are off`);
     }
@@ -613,6 +617,108 @@ test('disabled clients produce null input-path fields and take no new write-path
       'the pre-existing pipeAndScheduleMs derivation is unchanged');
     assert.equal(typeof timings.writeAtEpochMs, 'number',
       'the pre-existing pre-write stamp is retained unchanged');
+  } finally {
+    await client.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('stdin.write() returning false records writeCanContinue=false and derives no timestamp from it', async () => {
+  // Node semantics: write() returns true while the internal buffer stays
+  // below the high-water mark (caller may continue writing) and false on
+  // backpressure (caller should wait for 'drain'). Neither value proves
+  // delivery, flushing, or whether the chunk remains buffered. The stub
+  // forces the false return at the write() boundary (a flowing
+  // PassThrough can drain synchronously and report true despite a tiny
+  // high-water mark; the false return is the interface under test, and
+  // the chunk itself still reaches the helper). Every timestamp-derived
+  // field must behave exactly as in the true case.
+  setNativeHelperSpawnForTests(() => {
+    const child = fakeHelper(async request => {
+      if (request.command === 'open') return openResponse;
+      await sleep(30);
+      const firstChar = Date.now() - 5;
+      return { frames: request.frames,
+        helperRequestLineReadAtMs: firstChar + 9.5,
+        helperFirstCharConsumedAtEpochMs: firstChar,
+        helperLineAssemblyMs: 9.5,
+        helperRepliedAtMs: Date.now() };
+    });
+    const writeThrough = child.stdin.write.bind(child.stdin);
+    child.stdin.write = (chunk, callback) => { writeThrough(chunk, callback); return false; };
+    return child;
+  });
+  const client = new NativeVst3Client('/fake/apex-vst3-host.exe',
+    { timeoutMs: 5000, detailedTimings: true });
+  try {
+    await client.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const timings = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
+    assert.equal(timings.writeCanContinue, false,
+      'false (backpressure) is recorded verbatim, not interpreted as buffered or delivered');
+    assert.equal(typeof timings.parentWriteCallMs, 'number',
+      'parent write-call duration is still measured on the monotonic clock');
+    assert.ok(timings.parentWriteCallMs >= 0);
+    assert.equal(typeof timings.helperWriteToFirstCharMs, 'number',
+      'write-to-first-character still derives from epoch stamps, never from the return value');
+    assert.equal(timings.helperLineAssemblyMs, 9.5);
+  } finally {
+    await client.dispose();
+    setNativeHelperSpawnForTests(null);
+  }
+});
+
+test('write callback not yet dispatched at response handling leaves callback fields null (not observed)', async () => {
+  // Node's write callback fires asynchronously at dispatch. If the helper
+  // response is handled first, the callback stamp, ordering bool and
+  // interval must all stay null - meaning NOT OBSERVED, distinct from a
+  // measured false - and a later dispatch must not mutate the settled
+  // record. The audio request must never wait for the callback. The stub
+  // withholds the callback until the test releases it, and uses a huge
+  // high-water mark so the raw write() return is deterministically true.
+  let heldCallback = null;
+  setNativeHelperSpawnForTests(() => {
+    const child = fakeHelper(async request => {
+      if (request.command === 'open') return openResponse;
+      await sleep(30);
+      const firstChar = Date.now() - 5;
+      return { frames: request.frames,
+        helperRequestLineReadAtMs: firstChar + 9.5,
+        helperFirstCharConsumedAtEpochMs: firstChar,
+        helperLineAssemblyMs: 9.5,
+        helperRepliedAtMs: Date.now() };
+    }, { stdinHighWaterMark: 1 << 20 });
+    const writeThrough = child.stdin.write.bind(child.stdin);
+    child.stdin.write = (chunk, callback) => {
+      heldCallback = callback;
+      return writeThrough(chunk);
+    };
+    return child;
+  });
+  const client = new NativeVst3Client('/fake/apex-vst3-host.exe',
+    { timeoutMs: 5000, detailedTimings: true });
+  try {
+    await client.open({ path: '/fake/plugin.vst3', classId: 'abcd' }, { sampleRate: 48000, kind: 'effect' });
+    const timings = {};
+    await client.processAudio(1024, new Float32Array(2048), [], 120, timings);
+    assert.equal(timings.writeCanContinue, true,
+      'raw write() return true (may continue writing) is recorded verbatim');
+    assert.equal(typeof timings.helperWriteToFirstCharMs, 'number',
+      'normal epoch derivation is unaffected by the withheld callback');
+    assert.equal(timings.writeCallbackDispatchedAtMs, null,
+      'callback not observed before response handling: dispatch stamp stays null');
+    assert.equal(timings.writeCallbackBeforeFirstChar, null,
+      'unobserved ordering is null, never an inferred true or false');
+    assert.equal(timings.helperCallbackToFirstCharMs, null,
+      'no callback interval is fabricated for an unobserved dispatch');
+    assert.equal(typeof heldCallback, 'function',
+      'the request resolved without waiting for the callback (dispatch still withheld)');
+    heldCallback();
+    await sleep(20);
+    assert.equal(timings.writeCallbackDispatchedAtMs, null,
+      'a late dispatch does not mutate the settled record');
+    assert.equal(timings.writeCallbackBeforeFirstChar, null);
+    assert.equal(timings.helperCallbackToFirstCharMs, null);
   } finally {
     await client.dispose();
     setNativeHelperSpawnForTests(null);
