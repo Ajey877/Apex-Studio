@@ -306,6 +306,29 @@ test('detailed instrumentation is opted into only by the diagnostic step, and pr
     /writeCallbackBeforeFirstChar/,
     'callback ordering vs first-character consumption must be recorded, never clamped',
   );
+  // Write-return semantics (corrected from PR #320): the raw stdin.write()
+  // boolean is recorded verbatim as writeCanContinue - true = buffer below
+  // the high-water mark (may continue writing), false = backpressure. It
+  // proves nothing about delivery or buffering of the chunk.
+  assert.match(
+    client,
+    /stamp\.writeCanContinue = writeCanContinue/,
+    'the raw write() return must be recorded verbatim under its corrected name',
+  );
+  assert.doesNotMatch(
+    client,
+    /writeReturnedBuffered/,
+    'the incorrect buffered interpretation of the write() return must not remain',
+  );
+  // Callback-ordering availability: dispatch is stamped only while the
+  // request is still in flight, so a response handled first leaves the
+  // callback fields null (not observed) and a late dispatch cannot mutate
+  // the settled record. The audio request never awaits the callback.
+  assert.match(
+    client,
+    /this\.#pending === pending/,
+    'late write callbacks must not stamp a settled record',
+  );
 });
 
 test('no repetition is retried: the diagnostic never lowers or repeats a run count', () => {

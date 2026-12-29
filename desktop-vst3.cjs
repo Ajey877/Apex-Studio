@@ -410,12 +410,14 @@ function registerVst3({ app, ipcMain, dialog, getWindow }) {
         // otherwise). helperLineAssemblyMs is helper-monotonic; the epoch
         // stamps are cross-process wall clock on this machine; the write
         // callback dispatch is an asynchronous diagnostic observation, not
-        // a pipe-flush boundary (see client.mjs).
+        // a pipe-flush boundary (see client.mjs). writeCanContinue is the raw
+        // stdin.write() return (true = may continue writing, false =
+        // backpressure; proves nothing about delivery or buffering).
         helperFirstCharConsumedAtEpochMs: helper.helperFirstCharConsumedAtEpochMs ?? null,
         helperLineAssemblyMs: helper.helperLineAssemblyMs ?? null,
         helperWriteToFirstCharMs: helper.helperWriteToFirstCharMs ?? null,
         parentWriteCallMs: helper.parentWriteCallMs ?? null,
-        writeReturnedBuffered: helper.writeReturnedBuffered ?? null,
+        writeCanContinue: helper.writeCanContinue ?? null,
         writeCallbackDispatchedAtMs: helper.writeCallbackDispatchedAtMs ?? null,
         helperCallbackToFirstCharMs: helper.helperCallbackToFirstCharMs ?? null,
         writeCallbackBeforeFirstChar: helper.writeCallbackBeforeFirstChar ?? null,
@@ -501,12 +503,14 @@ function registerVst3({ app, ipcMain, dialog, getWindow }) {
         // otherwise). helperLineAssemblyMs is helper-monotonic; the epoch
         // stamps are cross-process wall clock on this machine; the write
         // callback dispatch is an asynchronous diagnostic observation, not
-        // a pipe-flush boundary (see client.mjs).
+        // a pipe-flush boundary (see client.mjs). writeCanContinue is the raw
+        // stdin.write() return (true = may continue writing, false =
+        // backpressure; proves nothing about delivery or buffering).
         helperFirstCharConsumedAtEpochMs: helper.helperFirstCharConsumedAtEpochMs ?? null,
         helperLineAssemblyMs: helper.helperLineAssemblyMs ?? null,
         helperWriteToFirstCharMs: helper.helperWriteToFirstCharMs ?? null,
         parentWriteCallMs: helper.parentWriteCallMs ?? null,
-        writeReturnedBuffered: helper.writeReturnedBuffered ?? null,
+        writeCanContinue: helper.writeCanContinue ?? null,
         writeCallbackDispatchedAtMs: helper.writeCallbackDispatchedAtMs ?? null,
         helperCallbackToFirstCharMs: helper.helperCallbackToFirstCharMs ?? null,
         writeCallbackBeforeFirstChar: helper.writeCallbackBeforeFirstChar ?? null,

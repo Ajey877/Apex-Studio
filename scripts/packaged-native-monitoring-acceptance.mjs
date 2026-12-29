@@ -897,11 +897,13 @@ if (process.env.GITHUB_ACTIONS) {
     // line assembly. w2fc + asm should approximately account for pipe,
     // subject to epoch-clock limitations. cb2fc = approximate async
     // write-callback-dispatch to first-character interval (null when the
-    // callback dispatched after; see cbFirst) - a diagnostic observation,
-    // never a partition component. wbuf = write() backpressure boolean.
+    // callback dispatched after, or was not yet observed at response time;
+    // see cbFirst) - a diagnostic observation, never a partition component.
+    // wcont = raw stdin.write() return (true = may continue writing,
+    // false = backpressure; proves nothing about delivery or buffering).
     pw: r2(block.parentWriteCallMs), w2fc: r2(block.helperWriteToFirstCharMs),
     asm: r2(block.helperLineAssemblyMs), cb2fc: r2(block.helperCallbackToFirstCharMs),
-    wbuf: block.writeReturnedBuffered ?? null, cbFirst: block.writeCallbackBeforeFirstChar ?? null,
+    wcont: block.writeCanContinue ?? null, cbFirst: block.writeCallbackBeforeFirstChar ?? null,
     inst: r2(block.helperInstanceProcessMs), prep: r2(block.helperHostPrepareMs),
     cb: r2(block.helperPluginCallbackMs), coll: r2(block.helperHostCollectMs),
     // Helper-thread CPU time for the same spans: wall minus CPU is descheduling,
