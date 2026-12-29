@@ -373,6 +373,20 @@ interface NativeProcessRecord {
   helperRoundTripMs?: number | null;
   helperFrameParseMs?: number | null;
   helperPipeAndScheduleMs?: number | null;
+  // Input-path decomposition, detailed diagnostic sessions only (null
+  // otherwise): first character CONSUMED by the helper loop (not physical
+  // pipe arrival), helper-monotonic line assembly, parent write-call
+  // duration, write() backpressure boolean, async write-callback dispatch
+  // stamp, and the approximate callback-to-first-character interval (null
+  // when callback dispatched after first-character consumption).
+  helperFirstCharConsumedAtEpochMs?: number | null;
+  helperLineAssemblyMs?: number | null;
+  helperWriteToFirstCharMs?: number | null;
+  parentWriteCallMs?: number | null;
+  writeReturnedBuffered?: boolean | null;
+  writeCallbackDispatchedAtMs?: number | null;
+  helperCallbackToFirstCharMs?: number | null;
+  writeCallbackBeforeFirstChar?: boolean | null;
   helperDecodeMs?: number | null;
   // The helper's own split of Instance::process() at the host/plug-in boundary.
   // helperInstanceProcessMs is the total; the three sub-spans partition it.
@@ -639,6 +653,18 @@ export async function measureNativeVst3MonitoringCoexistence(engine: typeof audi
       helperFrameParseMs: num(record.helperFrameParseMs),
       // The three spans measured inside the helper process itself.
       helperPipeAndScheduleMs: num(record.helperPipeAndScheduleMs),
+      // Input-path decomposition, verbatim (null unless detailed
+      // instrumentation was opted into for this block).
+      helperFirstCharConsumedAtEpochMs: num(record.helperFirstCharConsumedAtEpochMs),
+      helperLineAssemblyMs: num(record.helperLineAssemblyMs),
+      helperWriteToFirstCharMs: num(record.helperWriteToFirstCharMs),
+      parentWriteCallMs: num(record.parentWriteCallMs),
+      writeReturnedBuffered: typeof record.writeReturnedBuffered === 'boolean'
+        ? record.writeReturnedBuffered : null,
+      writeCallbackDispatchedAtMs: num(record.writeCallbackDispatchedAtMs),
+      helperCallbackToFirstCharMs: num(record.helperCallbackToFirstCharMs),
+      writeCallbackBeforeFirstChar: typeof record.writeCallbackBeforeFirstChar === 'boolean'
+        ? record.writeCallbackBeforeFirstChar : null,
       helperDecodeMs: num(record.helperDecodeMs),
       // `num` yields null for anything absent or non-finite, so a helper that did
       // not report a span stays visibly unmeasured instead of reading as zero.

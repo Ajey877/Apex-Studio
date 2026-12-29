@@ -836,6 +836,16 @@ int main(int argc, char** argv) {
     // The parent stopped reading responses: nothing further can be answered.
     if (ApexVst3Host::protocolChannel().isBroken()) break;
     line.clear();
+    // First-character-CONSUMED stamps for the input-path decomposition. Set
+    // only on the detailed-timing opt-in (spawn env, same flag that gates
+    // the startup calibration) and only when the byte loop below actually
+    // consumes a payload character; the editor path, EOF-before-any-char
+    // and disabled mode all leave these empty, which the reply reports as
+    // null (not applicable), never as a fabricated zero. "Consumed" means
+    // std::cin.get() returned the character to this loop - stdio may have
+    // buffered it earlier, so this is NOT a physical pipe-arrival time.
+    std::optional<double> firstCharConsumedMonoMs;
+    std::optional<double> firstCharConsumedEpochMs;
 #ifdef _WIN32
     if (editor) {
       bool eof = false;
@@ -857,6 +867,10 @@ int main(int argc, char** argv) {
     {
       char c;
       while (std::cin.get(c) && c != '\n') {
+        if (detailedTimingsEnabled && !firstCharConsumedMonoMs.has_value()) {
+          firstCharConsumedMonoMs = monotonicMs();
+          firstCharConsumedEpochMs = apexEpochMs();
+        }
         line.push_back(c);
         if (line.size() > kMaxRequest) {
           reply({{"ok", false}, {"error", "Request exceeds 8 MiB limit"}});
@@ -869,6 +883,12 @@ int main(int argc, char** argv) {
     // Stamped before parsing: the gap between the main process writing the request
     // and this line arriving is pipe transfer plus however long the OS left this
     // helper descheduled, which is the part no main-process measurement can see.
+    // With detailed opt-in, firstCharConsumed* (above) splits that gap: the
+    // epoch stamp lets the parent bound write-to-first-character-consumed
+    // (cross-process epoch clocks, same machine, subject to clock steps),
+    // and requestLineReadMonoMs - firstCharConsumedMonoMs is the helper's
+    // own line-assembly time on one monotonic clock. Neither claims to
+    // separate OS pipe-copy time from helper scheduling time.
     const double requestLineReadAtMs = apexEpochMs();
     const double requestLineReadMonoMs = monotonicMs();
     std::string command;
@@ -1067,6 +1087,17 @@ int main(int argc, char** argv) {
         reply({{"ok", true}, {"frames", pcm.size() / 2}, {"channels", 2},
                // Cross-process correlation only - both are wall clock.
                {"helperRequestLineReadAtMs", requestLineReadAtMs},
+               // Input-path decomposition (detailed opt-in sessions only;
+               // null otherwise): first-character-CONSUMED epoch stamp and
+               // line assembly on the helper monotonic clock, from first
+               // consumed payload character to the complete-line stamps
+               // above. Null on the editor path and when no payload
+               // character was consumed.
+               {"helperFirstCharConsumedAtEpochMs",
+                firstCharConsumedEpochMs ? json(*firstCharConsumedEpochMs) : json(nullptr)},
+               {"helperLineAssemblyMs",
+                firstCharConsumedMonoMs ? json(requestLineReadMonoMs - *firstCharConsumedMonoMs)
+                                        : json(nullptr)},
                {"helperRepliedAtMs", apexEpochMs()},
                // Intra-process durations, all monotonic. The three sub-spans
                // partition helperInstanceProcessMs and must not be added to it.

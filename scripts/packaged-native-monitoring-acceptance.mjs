@@ -890,6 +890,18 @@ if (process.env.GITHUB_ACTIONS) {
     qWait: r2(block.helperQueueWaitMs), ser: r2(block.helperSerializeMs),
     hRtt: r2(block.helperRoundTripMs), parse: r2(block.helperFrameParseMs),
     pipe: r2(block.helperPipeAndScheduleMs), decode: r2(block.helperDecodeMs),
+    // Input-path decomposition (detailed diagnostic sessions only; null on
+    // the five-run gate): pw = parent write() call duration (parent
+    // monotonic), w2fc = pre-write stamp to first character CONSUMED by the
+    // helper loop (cross-process epoch clocks), asm = helper-monotonic
+    // line assembly. w2fc + asm should approximately account for pipe,
+    // subject to epoch-clock limitations. cb2fc = approximate async
+    // write-callback-dispatch to first-character interval (null when the
+    // callback dispatched after; see cbFirst) - a diagnostic observation,
+    // never a partition component. wbuf = write() backpressure boolean.
+    pw: r2(block.parentWriteCallMs), w2fc: r2(block.helperWriteToFirstCharMs),
+    asm: r2(block.helperLineAssemblyMs), cb2fc: r2(block.helperCallbackToFirstCharMs),
+    wbuf: block.writeReturnedBuffered ?? null, cbFirst: block.writeCallbackBeforeFirstChar ?? null,
     inst: r2(block.helperInstanceProcessMs), prep: r2(block.helperHostPrepareMs),
     cb: r2(block.helperPluginCallbackMs), coll: r2(block.helperHostCollectMs),
     // Helper-thread CPU time for the same spans: wall minus CPU is descheduling,

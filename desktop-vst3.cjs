@@ -406,6 +406,19 @@ function registerVst3({ app, ipcMain, dialog, getWindow }) {
         // Inside the helper: how long the OS left it descheduled after the request
         // was written, and how long JSON/base64 decode took.
         helperPipeAndScheduleMs: helper.pipeAndScheduleMs ?? null,
+        // Input-path decomposition (detailed diagnostic sessions only; null
+        // otherwise). helperLineAssemblyMs is helper-monotonic; the epoch
+        // stamps are cross-process wall clock on this machine; the write
+        // callback dispatch is an asynchronous diagnostic observation, not
+        // a pipe-flush boundary (see client.mjs).
+        helperFirstCharConsumedAtEpochMs: helper.helperFirstCharConsumedAtEpochMs ?? null,
+        helperLineAssemblyMs: helper.helperLineAssemblyMs ?? null,
+        helperWriteToFirstCharMs: helper.helperWriteToFirstCharMs ?? null,
+        parentWriteCallMs: helper.parentWriteCallMs ?? null,
+        writeReturnedBuffered: helper.writeReturnedBuffered ?? null,
+        writeCallbackDispatchedAtMs: helper.writeCallbackDispatchedAtMs ?? null,
+        helperCallbackToFirstCharMs: helper.helperCallbackToFirstCharMs ?? null,
+        writeCallbackBeforeFirstChar: helper.writeCallbackBeforeFirstChar ?? null,
         helperDecodeMs: helper.helperDecodeMs ?? null,
         // The helper splits its own per-block work at the host/plug-in boundary.
         // `helperInstanceProcessMs` is the whole Instance::process(); the three
@@ -484,6 +497,19 @@ function registerVst3({ app, ipcMain, dialog, getWindow }) {
         helperQueueWaitMs: helper.queueWaitMs ?? null, helperSerializeMs: helper.serializeMs ?? null,
         helperRoundTripMs: helper.helperRoundTripMs ?? null, helperFrameParseMs: helper.frameParseMs ?? null,
         helperPipeAndScheduleMs: helper.pipeAndScheduleMs ?? null,
+        // Input-path decomposition (detailed diagnostic sessions only; null
+        // otherwise). helperLineAssemblyMs is helper-monotonic; the epoch
+        // stamps are cross-process wall clock on this machine; the write
+        // callback dispatch is an asynchronous diagnostic observation, not
+        // a pipe-flush boundary (see client.mjs).
+        helperFirstCharConsumedAtEpochMs: helper.helperFirstCharConsumedAtEpochMs ?? null,
+        helperLineAssemblyMs: helper.helperLineAssemblyMs ?? null,
+        helperWriteToFirstCharMs: helper.helperWriteToFirstCharMs ?? null,
+        parentWriteCallMs: helper.parentWriteCallMs ?? null,
+        writeReturnedBuffered: helper.writeReturnedBuffered ?? null,
+        writeCallbackDispatchedAtMs: helper.writeCallbackDispatchedAtMs ?? null,
+        helperCallbackToFirstCharMs: helper.helperCallbackToFirstCharMs ?? null,
+        writeCallbackBeforeFirstChar: helper.writeCallbackBeforeFirstChar ?? null,
         helperDecodeMs: helper.helperDecodeMs ?? null,
         helperInstanceProcessMs: helper.helperInstanceProcessMs ?? null,
         helperHostPrepareMs: helper.helperHostPrepareMs ?? null,
