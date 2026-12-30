@@ -241,6 +241,9 @@ export const computeChannelFreezeFingerprint = (
       patternLength: finite(findPatternForClip(source.patterns, clip)?.lengthSteps, 0),
       steps: content.steps.map(cell => (cell === true ? 1 : 0)).join(''),
       notes: content.notes.map(note => stableStringify(note, NOTE_FIELDS_OUTSIDE_FREEZE)),
+      // The lane is baked into frozen audio from S2 on (voices bend with it),
+      // so editing it must stale the freeze exactly like a note edit.
+      pitchBendEvents: content.pitchBendEvents.map(event => ({ step: event.step, value: event.value })),
     };
   });
   const automation = source.clips

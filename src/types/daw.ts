@@ -190,13 +190,6 @@ export interface VideoScoringTrack {
   hitPoints: Array<{ id: string; bar: number; name: string; type: 'dialogue' | 'hit' | 'cue' | 'transition'; color: string }>;
 }
 
-export interface MpeNoteExpression {
-  noteId: string;
-  pitchBendCurve: Array<{ timeStep: number; semitones: number }>; // -48 to +48 per-note bend
-  pressureCurve: Array<{ timeStep: number; pressure: number }>; // 0 to 1 aftertouch
-  slideTimbreCurve: Array<{ timeStep: number; timbre: number }>; // 0 to 1 CC74 brightness
-}
-
 export interface AutomationPoint {
   x: number; // 0 to 1 normalized along clip length or bar position
   y: number; // 0 to 1 normalized parameter value
@@ -422,6 +415,13 @@ export interface Channel {
   steps: boolean[]; // Channel-scoped sequencer data; typically 16/32, may preserve later steps
   stepVelocities?: number[];
   notes: Note[]; // Notes for piano roll
+  /**
+   * Live pitch-bend lane for the SELECTED pattern (the bend counterpart of
+   * `steps`/`notes`): stored on the pattern's `PatternChannelContent` while
+   * another pattern is selected. Absent = no bend events. Owned by
+   * `src/state/patternContent.ts` alongside the rest of the pattern content.
+   */
+  pitchBendEvents?: PitchBendLaneEvent[];
   synthParams: SynthParameters;
   /**
    * Phase 8B — persisted wavetable instrument settings. Optional so every
@@ -783,6 +783,19 @@ export interface PlaylistTrack {
 }
 
 /**
+ * One channel-wide pitch-bend lane event (MIDI pitch bend is channel-wide,
+ * not per-note). `step` is a fractional pattern-relative step position and
+ * `value` is normalized bend in [-1, 1] (0 = centre). Apex assumes a
+ * ±2-semitone bend range; hardware sensitivity may differ. A lane holds at
+ * most 1,024 events (enforced by `sanitizePitchBendEvents` in
+ * `src/state/patternContent.ts`).
+ */
+export interface PitchBendLaneEvent {
+  step: number;
+  value: number;
+}
+
+/**
  * One channel's sequencer content inside one pattern: its step-sequencer cells
  * and its piano-roll notes. Same shapes as `Channel.steps` / `Channel.notes`.
  */
@@ -790,6 +803,8 @@ export interface PatternChannelContent {
   channelId: string;
   steps: boolean[];
   notes: Note[];
+  /** Optional pitch-bend lane; absent = no bend events (centre throughout). */
+  pitchBendEvents?: PitchBendLaneEvent[];
 }
 
 export interface Pattern {

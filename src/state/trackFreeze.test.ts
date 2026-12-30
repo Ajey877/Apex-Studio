@@ -89,6 +89,7 @@ test('10H: everything baked into the freeze makes it stale when edited', () => {
     ['channel volume', editChannel(state, 'lead', { volume: lead.volume * 0.5 })],
     ['channel pan', editChannel(state, 'lead', { pan: 0.4 })],
     ['channel pitch', editChannel(state, 'lead', { pitch: 3 })],
+    ['a pitch-bend lane edit', editChannel(state, 'lead', { pitchBendEvents: [{ step: 0, value: 0.5 }, { step: 8, value: -0.25 }] })],
     ['instrument type', editChannel(state, 'lead', { instrumentType: lead.instrumentType === 'fmsynth' ? 'minisynth' : 'fmsynth' })],
     ['synth parameters', editChannel(state, 'lead', { synthParams: { ...(lead.synthParams as object), filterCutoff: 1234 } } as Partial<Channel>)],
     ['clip position', editClip(state, 'lead-a', { startBar: 1 })],
