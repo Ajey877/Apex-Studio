@@ -845,6 +845,30 @@ describe('Pitch-bend lane: schema, sanitization and pattern plumbing (S1)', () =
     assert.deepEqual(channelById(liveRepaired, 'ch-1').pitchBendEvents, [], 'malformed live lane sanitized');
   });
 
+  it('normalize sanitizes live lanes with no patterns, preserving reference identity when clean', () => {
+    const malformed = baseState();
+    malformed.patterns = [];
+    malformed.channels[0].pitchBendEvents = [{ step: 4, value: 9 }, { step: 0, value: -9 }] as never;
+    const repaired = normalizePatternContentModel(malformed);
+    assert.notEqual(repaired, malformed);
+    assert.deepEqual(repaired.patterns, []);
+    assert.deepEqual(channelById(repaired, 'ch-1').pitchBendEvents, [{ step: 0, value: -1 }, { step: 4, value: 1 }]);
+
+    const absent = baseState();
+    absent.patterns = undefined as never;
+    absent.channels[0].pitchBendEvents = [{ step: 3, value: 2 }] as never;
+    assert.deepEqual(channelById(normalizePatternContentModel(absent), 'ch-1').pitchBendEvents, [{ step: 3, value: 1 }]);
+
+    const clean = baseState();
+    clean.patterns = [];
+    clean.channels[0].pitchBendEvents = structuredClone(lane);
+    assert.equal(normalizePatternContentModel(clean), clean, 'clean empty-patterns document returns by reference');
+
+    const cleanAbsent = baseState();
+    cleanAbsent.patterns = undefined as never;
+    assert.equal(normalizePatternContentModel(cleanAbsent), cleanAbsent);
+  });
+
   it('sanitizePatternChannelContent repairs lanes inside malformed entries', () => {
     const sanitized = sanitizePatternChannelContent([
       { channelId: 'ch-1', steps: [true], notes: [], pitchBendEvents: [{ step: 3, value: 7 }, { step: 1, value: -7 }] },

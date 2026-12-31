@@ -110,6 +110,18 @@ test('10H: everything baked into the freeze makes it stale when edited', () => {
   for (const [what, edited] of baked) assert.equal(status(edited), 'stale', what);
 });
 
+test('10H: an empty pitch-bend lane keeps the pre-lane fingerprint; a non-empty lane stales', () => {
+  const state = frozenProject();
+  const withEmpty = editChannel(state, 'lead', { pitchBendEvents: [] });
+  assert.equal(fingerprint(withEmpty), fingerprint(state), 'empty lane fingerprints identically to an absent lane');
+  assert.equal(status(withEmpty), 'frozen', 'a freeze recorded before lanes existed still matches');
+  assert.equal(
+    status(editChannel(state, 'lead', { pitchBendEvents: [{ step: 0, value: 0.5 }] })),
+    'stale',
+    'a non-empty lane edit invalidates the freeze',
+  );
+});
+
 test('10H: everything that stays live leaves the freeze valid', () => {
   const state = frozenProject();
   const live: Array<[string, ProjectState]> = [

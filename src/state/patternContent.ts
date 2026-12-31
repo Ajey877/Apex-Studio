@@ -324,13 +324,13 @@ export const sanitizePatternChannelContent = (
  *   content.
  */
 export const normalizePatternContentModel = (state: ProjectState): ProjectState => {
-  if (!Array.isArray(state.patterns) || state.patterns.length === 0) return state;
   const rawChannels = Array.isArray(state.channels) ? state.channels : [];
   const channelIds = new Set(rawChannels.map(channel => channel?.id).filter((id): id is string => typeof id === 'string'));
 
   let changed = false;
-  // Live (selected-pattern) lanes are sanitized at the same boundary; clean
-  // lanes keep their reference, so a document this model wrote is unchanged.
+  // Live (selected-pattern) lanes are sanitized at the same boundary — also
+  // when there are no patterns to normalize. Clean lanes keep their
+  // reference, so a document this model wrote is unchanged.
   const channels = rawChannels.map(channel => {
     if (!isRecord(channel) || channel.pitchBendEvents === undefined) return channel;
     const sanitized = sanitizePitchBendEvents(channel.pitchBendEvents);
@@ -338,6 +338,9 @@ export const normalizePatternContentModel = (state: ProjectState): ProjectState 
     changed = true;
     return { ...channel, pitchBendEvents: sanitized };
   });
+  if (!Array.isArray(state.patterns) || state.patterns.length === 0) {
+    return changed ? { ...state, channels } : state;
+  }
   let patterns = state.patterns.map(pattern => {
     if (!isRecord(pattern) || !('channelContent' in pattern)) return pattern;
     if (!Array.isArray(pattern.channelContent)) {
