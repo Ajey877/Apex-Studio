@@ -63,35 +63,46 @@ interface TimelineEvent {
 }
 
 /**
- * Timeline-faithful AudioParam double (S2 correction): `.value` is the value
+ * Timeline-faithful AudioParam double (S2 corrections): `.value` is the value
  * at the context's current time given the scheduled events — a FUTURE
  * setValueAtTime/ramp does not change `.value` until its time arrives.
  * (An immediate-assignment double would hide exactly the class of bug where
  * a bend base is re-discovered from `.value` after future events were
- * scheduled.) Direct `.value` assignment mirrors WebAudio: events at/after
- * now are cancelled and the new value applies from now. The shared `log`
+ * scheduled.) Intrinsic defaults mirror the real nodes (oscillator
+ * frequency 440 Hz, gain 1, buffer-source playbackRate 1, biquad frequency
+ * 1000 Hz). Direct `.value` assignment applies from now WITHOUT deleting
+ * future events, per documented AudioParam behavior. The shared `log`
  * remains append-only so tests can assert the full call history, including
  * events a later cancel removed from the effective timeline.
  */
 class RecParam {
   private readonly timeline: TimelineEvent[] = [];
   private seq = 0;
-  private intrinsic = 0;
+  private intrinsic: number;
 
   constructor(
     private readonly log: ParamEvent[],
     private readonly nodeId: number,
     private readonly name: string,
     private readonly now: () => number,
-  ) {}
+    initialValue = 0,
+  ) {
+    this.intrinsic = initialValue;
+  }
 
   get value(): number {
     return this.valueAt(this.now());
   }
 
   set value(next: number) {
+    // Documented AudioParam behavior (final S2 correction): assigning
+    // `.value` applies from now and updates the intrinsic value, but does
+    // NOT delete future automation events — a later scheduled event still
+    // takes effect at its time. (Removing future events is what
+    // `cancelScheduledValues` is for.) The new set event carries a higher
+    // sequence than any event already at `now`, so it wins from now until
+    // the next future event.
     const at = this.now();
-    this.removeFrom(at);
     this.timeline.push({ op: 'set', value: next, time: at, seq: this.seq++ });
     this.intrinsic = next;
     this.log.push({ nodeId: this.nodeId, param: this.name, op: 'set', value: next, time: at });
@@ -158,12 +169,16 @@ class RecNode {
   loopEnd = 0;
   stopCalls = 0;
   startCalls = 0;
-  constructor(log: ParamEvent[], now: () => number) {
-    this.gain = new RecParam(log, this.id, 'gain', now);
-    this.frequency = new RecParam(log, this.id, 'frequency', now);
-    this.detune = new RecParam(log, this.id, 'detune', now);
-    this.playbackRate = new RecParam(log, this.id, 'playbackRate', now);
-    this.pan = new RecParam(log, this.id, 'pan', now);
+  constructor(
+    log: ParamEvent[],
+    now: () => number,
+    initials: Partial<Record<'gain' | 'frequency' | 'detune' | 'playbackRate' | 'pan', number>> = {},
+  ) {
+    this.gain = new RecParam(log, this.id, 'gain', now, initials.gain ?? 0);
+    this.frequency = new RecParam(log, this.id, 'frequency', now, initials.frequency ?? 0);
+    this.detune = new RecParam(log, this.id, 'detune', now, initials.detune ?? 0);
+    this.playbackRate = new RecParam(log, this.id, 'playbackRate', now, initials.playbackRate ?? 0);
+    this.pan = new RecParam(log, this.id, 'pan', now, initials.pan ?? 0);
   }
   connect() {}
   start() { this.startCalls += 1; }
@@ -177,16 +192,19 @@ class RecContext {
   readonly log: ParamEvent[] = [];
   readonly oscillators: RecNode[] = [];
   readonly bufferSources: RecNode[] = [];
-  createGain() { return new RecNode(this.log, () => this.currentTime); }
-  createBiquadFilter() { return new RecNode(this.log, () => this.currentTime); }
-  createStereoPanner() { return new RecNode(this.log, () => this.currentTime); }
+  // Intrinsic defaults mirror the real AudioParams: GainNode.gain=1,
+  // BiquadFilter.frequency=1000, OscillatorNode.frequency=440 (detune=0),
+  // AudioBufferSourceNode.playbackRate=1, StereoPannerNode.pan=0.
+  createGain() { return new RecNode(this.log, () => this.currentTime, { gain: 1 }); }
+  createBiquadFilter() { return new RecNode(this.log, () => this.currentTime, { frequency: 1000 }); }
+  createStereoPanner() { return new RecNode(this.log, () => this.currentTime, { pan: 0 }); }
   createOscillator() {
-    const node = new RecNode(this.log, () => this.currentTime);
+    const node = new RecNode(this.log, () => this.currentTime, { frequency: 440, detune: 0 });
     this.oscillators.push(node);
     return node;
   }
   createBufferSource() {
-    const node = new RecNode(this.log, () => this.currentTime);
+    const node = new RecNode(this.log, () => this.currentTime, { playbackRate: 1 });
     this.bufferSources.push(node);
     return node;
   }
@@ -492,34 +510,53 @@ describe('pitch-bend S2 renderer surfaces', () => {
     );
   });
 
-  it('regression (S2 correction 1): future-scheduled voice bends around its intended built bases, not param.value', () => {
-    // Context currentTime=0, note scheduled at t=2, non-A4 pitch. The
-    // renderers schedule their tuning at t=2; because the double is
-    // timeline-faithful, `frequency.value` still reads the untouched
-    // intrinsic (0) at build time — any base "discovered" from `.value`
-    // here would be absent/wrong, and the bend surface would not exist.
-    const ctx = new RecContext();
-    assert.equal(ctx.currentTime, 0);
+  it('regression (S2 correction 1): future-scheduled C4 voice keeps 440 Hz before t=2, intended tuning at t=2, and bends around intended bases', () => {
+    // Context currentTime=0, note scheduled at t=2, non-A4 pitch (C4). The
+    // authoritative scenario is transport look-ahead: the renderer schedules
+    // tuning at t=2 while the context clock is still 0, and an onset bend is
+    // applied at t=2 during that same look-ahead. `.value` discovery breaks
+    // here demonstrably: before t=2 every oscillator still reads its real
+    // default, 440 Hz (A4) — so a `.value`-discovering implementation would
+    // bend every partial around 440 Hz instead of around C4 × its partial
+    // multiplier, producing plainly wrong frequencies.
     const f0 = 440 * Math.pow(2, (60 - 69) / 12); // C4 ≈ 261.63
-    const handle = renderGrandPianoVoice({
-      channel: makeChannel({ instrumentType: 'grand_piano' }),
-      note: { ...makeNote(), pitch: 60 },
-      time: 2,
-      destination: {} as AudioNode,
-      audioContext: ctx as unknown as BaseAudioContext, voiceId: 'v-future-piano', bpm: 120,
-    }) as InstrumentVoiceHandle;
+    const renderPianoAt2 = (ctx: RecContext, voiceId: string): InstrumentVoiceHandle =>
+      renderGrandPianoVoice({
+        channel: makeChannel({ instrumentType: 'grand_piano' }),
+        note: { ...makeNote(), pitch: 60 },
+        time: 2,
+        destination: {} as AudioNode,
+        audioContext: ctx as unknown as BaseAudioContext, voiceId, bpm: 120,
+      }) as InstrumentVoiceHandle;
 
+    // Build A — no bend: 440 Hz before t=2, intended C4 partials at t=2.
+    const ctxA = new RecContext();
+    assert.equal(ctxA.currentTime, 0);
+    renderPianoAt2(ctxA, 'v-future-piano-a');
+    for (const osc of ctxA.oscillators) {
+      assert.equal(osc.frequency.value, 440, 'before t=2 the oscillator still reads its 440 Hz default');
+    }
+    ctxA.currentTime = 2;
+    const [a1, a2, a3] = ctxA.oscillators;
+    approx(a1.frequency.value, f0, 'at t=2 the intended C4 fundamental takes effect');
+    approx(a2.frequency.value, f0 * 2.002, 'at t=2 the 2nd partial takes effect');
+    approx(a3.frequency.value, f0 * 3.006, 'at t=2 the 3rd partial takes effect');
+
+    // Build B — onset bend applied during look-ahead (currentTime still 0),
+    // exactly how the engine applies initialPitchBend at the voice time.
+    const ctx = new RecContext();
+    const handle = renderPianoAt2(ctx, 'v-future-piano-b');
     assert.equal(typeof handle.setPitchBend, 'function', 'bend surface exists despite future scheduling');
     for (const osc of ctx.oscillators) {
-      assert.ok(
-        Math.abs(osc.frequency.value - f0) > 1,
-        'future tuning must not be visible in .value at currentTime=0',
-      );
+      assert.equal(osc.frequency.value, 440, 'still at the 440 Hz default during look-ahead');
     }
 
     handle.setPitchBend!(1, 2);
     const [osc1, osc2, osc3] = ctx.oscillators;
-    approx(lastSet(ctx, osc1, 'frequency')!.value, f0 * UP2, 'fundamental bends around intended f0');
+    // A `.value`-discovering implementation would have captured 440 Hz for
+    // every oscillator above and bent around 440 (≈493.88 Hz at full bend
+    // for all three) — each assertion below rejects that wrong result.
+    approx(lastSet(ctx, osc1, 'frequency')!.value, f0 * UP2, 'fundamental bends around intended C4 f0');
     approx(lastSet(ctx, osc2, 'frequency')!.value, f0 * 2.002 * UP2, '2nd partial bends around f0*2.002');
     approx(lastSet(ctx, osc3, 'frequency')!.value, f0 * 3.006 * UP2, '3rd partial bends around f0*3.006');
     approx(
@@ -533,9 +570,38 @@ describe('pitch-bend S2 renderer surfaces', () => {
       'partial ratio preserved under bend',
     );
 
+    // At t=2 the bent tuning is what `.value` reports.
+    ctx.currentTime = 2;
+    approx(osc1.frequency.value, f0 * UP2, 'bent fundamental in effect at t=2');
+    approx(osc2.frequency.value, f0 * 2.002 * UP2, 'bent 2nd partial in effect at t=2');
+    approx(osc3.frequency.value, f0 * 3.006 * UP2, 'bent 3rd partial in effect at t=2');
+
     // Centre again: exact built tuning restored at the note time.
     handle.setPitchBend!(0, 2);
     approx(lastSet(ctx, osc1, 'frequency')!.value, f0, 'centre restores intended f0');
+    approx(osc1.frequency.value, f0, 'centred fundamental in effect');
+  });
+
+  it('assigning .value applies now without erasing a scheduled future event', () => {
+    const ctx = new RecContext();
+    const osc = ctx.createOscillator();
+    assert.equal(osc.frequency.value, 440, 'OscillatorNode.frequency defaults to 440 Hz');
+
+    osc.frequency.setValueAtTime(880, 5);
+    assert.equal(osc.frequency.value, 440, 'future event does not change .value early');
+
+    osc.frequency.value = 220;
+    assert.equal(osc.frequency.value, 220, 'assignment applies from now');
+
+    ctx.currentTime = 5;
+    assert.equal(osc.frequency.value, 880, 'the scheduled future event still fires — assignment did not erase it');
+
+    // Both calls remain in the append-only history.
+    const sets = ctx.log.filter(e => e.nodeId === osc.id && e.param === 'frequency' && e.op === 'set');
+    assert.deepEqual(
+      sets.map(e => [e.value, e.time]),
+      [[880, 5], [220, 0]],
+    );
   });
 
   it('regression (S2 correction 2): 808 onset bend composes with the whole pitch-punch envelope', () => {
