@@ -70,7 +70,7 @@ interface TimelineEvent {
  * a bend base is re-discovered from `.value` after future events were
  * scheduled.) Intrinsic defaults mirror the real nodes (oscillator
  * frequency 440 Hz, gain 1, buffer-source playbackRate 1, biquad frequency
- * 1000 Hz). Direct `.value` assignment applies from now WITHOUT deleting
+ * 350 Hz / Q 1 / gain 0). Direct `.value` assignment applies from now WITHOUT deleting
  * future events, per documented AudioParam behavior. The shared `log`
  * remains append-only so tests can assert the full call history, including
  * events a later cancel removed from the effective timeline.
@@ -160,7 +160,7 @@ class RecNode {
   readonly detune: RecParam;
   readonly playbackRate: RecParam;
   readonly pan: RecParam;
-  readonly Q = { value: 0 };
+  readonly Q: RecParam;
   type = '';
   onended: (() => void) | null = null;
   buffer: AudioBuffer | null = null;
@@ -172,13 +172,14 @@ class RecNode {
   constructor(
     log: ParamEvent[],
     now: () => number,
-    initials: Partial<Record<'gain' | 'frequency' | 'detune' | 'playbackRate' | 'pan', number>> = {},
+    initials: Partial<Record<'gain' | 'frequency' | 'detune' | 'playbackRate' | 'pan' | 'Q', number>> = {},
   ) {
     this.gain = new RecParam(log, this.id, 'gain', now, initials.gain ?? 0);
     this.frequency = new RecParam(log, this.id, 'frequency', now, initials.frequency ?? 0);
     this.detune = new RecParam(log, this.id, 'detune', now, initials.detune ?? 0);
     this.playbackRate = new RecParam(log, this.id, 'playbackRate', now, initials.playbackRate ?? 0);
     this.pan = new RecParam(log, this.id, 'pan', now, initials.pan ?? 0);
+    this.Q = new RecParam(log, this.id, 'Q', now, initials.Q ?? 0);
   }
   connect() {}
   start() { this.startCalls += 1; }
@@ -193,10 +194,10 @@ class RecContext {
   readonly oscillators: RecNode[] = [];
   readonly bufferSources: RecNode[] = [];
   // Intrinsic defaults mirror the real AudioParams: GainNode.gain=1,
-  // BiquadFilter.frequency=1000, OscillatorNode.frequency=440 (detune=0),
-  // AudioBufferSourceNode.playbackRate=1, StereoPannerNode.pan=0.
+  // BiquadFilterNode frequency=350 / Q=1 / gain=0, OscillatorNode.frequency=440
+  // (detune=0), AudioBufferSourceNode.playbackRate=1, StereoPannerNode.pan=0.
   createGain() { return new RecNode(this.log, () => this.currentTime, { gain: 1 }); }
-  createBiquadFilter() { return new RecNode(this.log, () => this.currentTime, { frequency: 1000 }); }
+  createBiquadFilter() { return new RecNode(this.log, () => this.currentTime, { frequency: 350, Q: 1, gain: 0 }); }
   createStereoPanner() { return new RecNode(this.log, () => this.currentTime, { pan: 0 }); }
   createOscillator() {
     const node = new RecNode(this.log, () => this.currentTime, { frequency: 440, detune: 0 });
@@ -602,6 +603,17 @@ describe('pitch-bend S2 renderer surfaces', () => {
       sets.map(e => [e.value, e.time]),
       [[880, 5], [220, 0]],
     );
+  });
+
+  it('BiquadFilterNode defaults are frequency 350 Hz, Q 1, gain 0 (GainNode.gain stays 1)', () => {
+    const ctx = new RecContext();
+    const filter = ctx.createBiquadFilter();
+    assert.equal(filter.frequency.value, 350, 'BiquadFilterNode.frequency defaults to 350 Hz');
+    assert.equal(filter.Q.value, 1, 'BiquadFilterNode.Q defaults to 1');
+    assert.equal(filter.gain.value, 0, 'BiquadFilterNode.gain defaults to 0 dB');
+
+    const gain = ctx.createGain();
+    assert.equal(gain.gain.value, 1, 'GainNode.gain remains 1 (unchanged)');
   });
 
   it('regression (S2 correction 2): 808 onset bend composes with the whole pitch-punch envelope', () => {
