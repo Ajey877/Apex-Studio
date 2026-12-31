@@ -265,7 +265,7 @@ describe('Multi-Zone Sampler theme markup (UI-03M)', () => {
       'only the untouched implicit seed is protected from deletion');
     assert.match(code, /const canFallBackToCustomSample = Boolean\(selectedChannel\?\.customSample\?\.id\);/,
       'a channel with no body sample keeps its last zone');
-    assert.match(code, /audioEngine\.playNote\(targetChannel, \{ id: `zone-aud-\$\{Date\.now\(\)\}`, pitch: zone\.rootNote, start: 0, duration: 2, velocity: 0\.9 \}\);/,
+    assert.match(code, /audioEngine\.playNote\(targetChannel, \{ id: `zone-aud-\$\{Date\.now\(\)\}`, pitch: zone\.rootNote, start: 0, duration: 2, velocity: 0\.9 \}, undefined, undefined, undefined, 'preview'\);/,
       'audition still plays the zone root through the real engine');
     assert.match(code, /lowNote: Number\(e\.target\.value\)/, 'the low-key slider still writes lowNote');
     assert.match(code, /highNote: Number\(e\.target\.value\)/, 'the high-key slider still writes highNote');

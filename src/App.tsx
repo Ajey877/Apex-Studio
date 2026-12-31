@@ -1294,7 +1294,9 @@ export function App() {
       getProjectState: () => projectStateRef.current,
       getSelectedChannelId: () => selectedChannelIdRef.current,
       playNote: (channel, note, startTime, bpm, midiChannel) => {
-        audioEngine.playNote(channel, note, startTime, bpm, midiChannel);
+        // Pitch-bend S2: hardware/virtual-keyboard performance voices are
+        // explicitly 'live-input' — a pattern bend lane must never bend them.
+        audioEngine.playNote(channel, note, startTime, bpm, midiChannel, 'live-input');
       },
       stopChannelNote: (channelId, pitch, midiChannel) => {
         audioEngine.stopChannelNote(channelId, pitch, midiChannel);
@@ -3731,7 +3733,7 @@ export function App() {
         start: 0,
         duration: 0.8,
         velocity: 0.9
-      });
+      }, undefined, undefined, undefined, 'preview');
     }
     setTimeout(() => setPreviewingAudio(null), 800);
   };

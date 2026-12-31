@@ -143,7 +143,8 @@ export const SidechainRoutingModal: React.FC<SidechainRoutingModalProps> = ({
         notes: [],
         synthParams: {} as any
       },
-      { id: `sc-pump-${Date.now()}`, pitch: 36, start: 0, duration: 2, velocity: 0.9 }
+      { id: `sc-pump-${Date.now()}`, pitch: 36, start: 0, duration: 2, velocity: 0.9 },
+      undefined, undefined, undefined, 'preview'
     );
     setStatusMessage(
       isLevelDetected

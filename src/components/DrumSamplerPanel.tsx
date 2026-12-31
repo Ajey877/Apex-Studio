@@ -67,7 +67,8 @@ export const DrumSamplerPanel: React.FC<DrumSamplerPanelProps> = ({ channel, sam
         start: 0,
         duration: 1,
         velocity: 1
-      }
+      },
+      undefined, undefined, undefined, 'preview'
     );
   };
 

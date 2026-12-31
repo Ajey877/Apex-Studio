@@ -127,7 +127,7 @@ export const ArpeggiatorModal: React.FC<ArpeggiatorModalProps> = ({
       ...channel,
       arp: arpState
     };
-    audioEngine.playNote(tempChannel, dummyNote, undefined, bpm);
+    audioEngine.playNote(tempChannel, dummyNote, undefined, bpm, undefined, 'preview');
   };
 
   const handleSave = () => {

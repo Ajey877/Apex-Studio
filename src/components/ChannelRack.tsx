@@ -125,7 +125,7 @@ export const ChannelRack: React.FC<ChannelRackProps> = ({
         start: stepIndex,
         duration: 1,
         velocity: 0.85
-      });
+      }, undefined, undefined, undefined, 'preview');
     }
   };
 

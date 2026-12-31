@@ -135,6 +135,7 @@ export const WavetableSynthModal: React.FC<WavetableSynthModalProps> = ({
     audioEngine.playNote(
       { ...channel, instrumentType: 'wavetable' },
       { id: `wt-aud-${Date.now()}`, pitch: 60, start: 0, duration: 2, velocity: 0.85 },
+      undefined, undefined, undefined, 'preview',
     );
     showStatus(
       isWavetableChannel

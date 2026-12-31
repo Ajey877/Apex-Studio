@@ -139,7 +139,7 @@ export const InstrumentRack: React.FC<InstrumentRackProps> = ({
       start: 0,
       duration: 1.2,
       velocity: 0.9
-    });
+    }, undefined, undefined, undefined, 'preview');
   };
 
   if (channel.instrumentType === 'vst3') return <div id="fl-instrument-rack" className="h-full overflow-auto bg-[var(--apex-canvas)] text-[var(--apex-text)]">

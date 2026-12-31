@@ -1,4 +1,5 @@
 import type { InstrumentVoiceRenderer } from '../instrumentRegistry';
+import { pitchBendToFrequencyFactor } from './legacyVoiceUtils';
 
 const midiToFrequency = (midi: number) => 440 * Math.pow(2, (midi - 69) / 12);
 
@@ -58,6 +59,17 @@ export const renderFmSynthVoice: InstrumentVoiceRenderer = ({
       ampGain.gain.exponentialRampToValueAtTime(0.0001, now + release);
       try { carrier.stop(now + release + 0.05); } catch (_) {}
       try { modulator.stop(now + release + 0.05); } catch (_) {}
+    },
+    // Pitch-bend S2: carrier and modulator take the SAME factor, so their
+    // ratio (the FM timbre) is preserved at any bend value. The modulator
+    // gain envelope — which moves the carrier's instantaneous frequency via
+    // `carrier.frequency` — is untouched; bending only re-bases both
+    // oscillators' static tuning.
+    setPitchBend: (value: number, bendTime?: number) => {
+      const at = bendTime ?? ctx.currentTime;
+      const factor = pitchBendToFrequencyFactor(value);
+      try { carrier.frequency.setValueAtTime(carrierFreq * factor, at); } catch (_) {}
+      try { modulator.frequency.setValueAtTime(modFreq * factor, at); } catch (_) {}
     },
   };
 };

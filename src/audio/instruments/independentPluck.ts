@@ -1,5 +1,6 @@
 import type { InstrumentVoiceRenderer } from '../instrumentRegistry';
 import { GATE_CHARACTER, resolveGateSeconds } from '../noteGate';
+import { pitchBendToFrequencyFactor } from './legacyVoiceUtils';
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -92,6 +93,15 @@ export const renderIndependentPluckVoice: InstrumentVoiceRenderer = ({
       output.gain.exponentialRampToValueAtTime(0.0001, now + 0.02);
       try { body.stop(now + 0.025); } catch (_) {}
       try { overtone.stop(now + 0.025); } catch (_) {}
+    },
+    // Pitch-bend S2: body and overtone share the bend factor (the 2.01
+    // overtone ratio is preserved); the filter cutoff, which is derived from
+    // the unbent fundamental, is not retuned.
+    setPitchBend: (value: number, bendTime?: number) => {
+      const at = bendTime ?? ctx.currentTime;
+      const factor = pitchBendToFrequencyFactor(value);
+      try { body.frequency.setValueAtTime(frequency * factor, at); } catch (_) {}
+      try { overtone.frequency.setValueAtTime(frequency * 2.01 * factor, at); } catch (_) {}
     },
   };
 };

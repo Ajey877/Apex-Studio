@@ -1,11 +1,12 @@
 import type { InstrumentVoiceRenderer } from '../instrumentRegistry';
 import { GATE_CHARACTER, resolveGateSeconds } from '../noteGate';
-import { createLegacyVoiceHandle } from './legacyVoiceLifecycle';
+import { createLegacyVoiceHandle, type LegacyBendTarget } from './legacyVoiceLifecycle';
 import { midiToFrequency, createNoiseBuffer } from './legacyVoiceUtils';
 
 export const renderGrandPianoVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
     const duration = resolveGateSeconds(note.duration, bpm, {
@@ -29,16 +30,19 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     // Harmonic partials (f0, 2*f0, 3*f0, 4*f0) with inharmonicity
     const osc1 = ctx.createOscillator();
       lifecycleSources.push(osc1);
+      bendTargets.push({ source: osc1, baseFrequency: f0 });
     osc1.type = 'triangle';
     osc1.frequency.setValueAtTime(f0, time);
 
     const osc2 = ctx.createOscillator();
       lifecycleSources.push(osc2);
+      bendTargets.push({ source: osc2, baseFrequency: f0 * 2.002 });
     osc2.type = 'sine';
     osc2.frequency.setValueAtTime(f0 * 2.002, time);
 
     const osc3 = ctx.createOscillator();
       lifecycleSources.push(osc3);
+      bendTargets.push({ source: osc3, baseFrequency: f0 * 3.006 });
     osc3.type = 'sine';
     osc3.frequency.setValueAtTime(f0 * 3.006, time);
 
@@ -70,11 +74,12 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     const stopTime = time + duration + 0.5;
     osc1.stop(stopTime); osc2.stop(stopTime); osc3.stop(stopTime); hammer.stop(time + 0.02);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
 export const renderRhodesVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
     const duration = resolveGateSeconds(note.duration, bpm, {
@@ -91,12 +96,14 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     // Fundamental Sine Tine
     const tine = ctx.createOscillator();
       lifecycleSources.push(tine);
+      bendTargets.push({ source: tine, baseFrequency: f0 });
     tine.type = 'sine';
     tine.frequency.setValueAtTime(f0, time);
 
     // Bell overtone at 3.98x
     const bell = ctx.createOscillator();
       lifecycleSources.push(bell);
+      bendTargets.push({ source: bell, baseFrequency: f0 * 3.98 });
     bell.type = 'sine';
     bell.frequency.setValueAtTime(f0 * 3.98, time);
     const bellGain = ctx.createGain();
@@ -123,12 +130,14 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     tine.start(time); bell.start(time); lfo.start(time);
     const stopTime = time + duration + 0.35;
     tine.stop(stopTime); bell.stop(time + 0.2); lfo.stop(stopTime);
-  
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+
+  // The tremolo LFO is excluded: bend retunes tine + bell only.
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
 export const renderOrganVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
     const duration = resolveGateSeconds(note.duration, bpm, {
@@ -149,6 +158,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
   const ctx = audioContext;
 const osc = ctx.createOscillator();
       lifecycleSources.push(osc);
+      bendTargets.push({ source: osc, baseFrequency: f0 * h });
       osc.type = 'sine';
       osc.frequency.setValueAtTime(f0 * h, time);
       const g = ctx.createGain();
@@ -170,12 +180,14 @@ const osc = ctx.createOscillator();
     organGain.connect(destination);
     rotaryLfo.start(time);
     rotaryLfo.stop(time + duration + 0.1);
-  
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+
+  // The rotary LFO is excluded: bend retunes the drawbar oscillators only.
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
 export const renderPluckedGuitarVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
     const duration = resolveGateSeconds(note.duration, bpm, {
@@ -195,11 +207,13 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
 
     const osc1 = ctx.createOscillator();
       lifecycleSources.push(osc1);
+      bendTargets.push({ source: osc1, baseFrequency: f0 });
     osc1.type = 'sawtooth';
     osc1.frequency.setValueAtTime(f0, time);
 
     const osc2 = ctx.createOscillator();
       lifecycleSources.push(osc2);
+      bendTargets.push({ source: osc2, baseFrequency: f0 });
     osc2.type = 'triangle';
     osc2.frequency.setValueAtTime(f0, time);
     osc2.detune.setValueAtTime(4, time);
@@ -212,11 +226,12 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc1.start(time); osc2.start(time);
     osc1.stop(time + duration + 0.3); osc2.stop(time + duration + 0.3);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
 export const renderStringsVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
     const duration = resolveGateSeconds(note.duration, bpm, {
@@ -240,6 +255,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
   const ctx = audioContext;
 const osc = ctx.createOscillator();
       lifecycleSources.push(osc);
+      bendTargets.push({ source: osc, baseFrequency: f0 });
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(f0, time);
       osc.detune.setValueAtTime(d, time);
@@ -264,12 +280,14 @@ const osc = ctx.createOscillator();
 
     filter.connect(strGain);
     strGain.connect(destination);
-  
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+
+  // The vibrato LFO is excluded: bend retunes the string oscillators only.
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
 export const renderPizzicatoVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
 
@@ -285,6 +303,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
 
     const osc = ctx.createOscillator();
       lifecycleSources.push(osc);
+      bendTargets.push({ source: osc, baseFrequency: f0 });
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(f0, time);
 
@@ -295,11 +314,12 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc.start(time);
     osc.stop(time + 0.4);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
 export const renderBrassVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
     const duration = resolveGateSeconds(note.duration, bpm, {
@@ -322,12 +342,14 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
 
     const osc1 = ctx.createOscillator();
       lifecycleSources.push(osc1);
+      bendTargets.push({ source: osc1, baseFrequency: f0 });
     osc1.type = 'sawtooth';
     osc1.frequency.setValueAtTime(f0, time);
     osc1.detune.setValueAtTime(-8, time);
 
     const osc2 = ctx.createOscillator();
       lifecycleSources.push(osc2);
+      bendTargets.push({ source: osc2, baseFrequency: f0 });
     osc2.type = 'square';
     osc2.frequency.setValueAtTime(f0, time);
     osc2.detune.setValueAtTime(8, time);
@@ -340,11 +362,12 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc1.start(time); osc2.start(time);
     osc1.stop(time + duration + 0.25); osc2.stop(time + duration + 0.25);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
 export const renderMarimbaVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
   const lifecycleSources: AudioScheduledSourceNode[] = [];
+  const bendTargets: LegacyBendTarget[] = [];
 const f0 = midiToFrequency(note.pitch + channel.pitch);
     const vel = (note.velocity || 0.8) * channel.volume;
 
@@ -355,12 +378,14 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
 
     const osc = ctx.createOscillator();
       lifecycleSources.push(osc);
+      bendTargets.push({ source: osc, baseFrequency: f0 });
     osc.type = 'sine';
     osc.frequency.setValueAtTime(f0, time);
 
     // Wooden strike ping (4th harmonic)
     const ping = ctx.createOscillator();
       lifecycleSources.push(ping);
+      bendTargets.push({ source: ping, baseFrequency: f0 * 4 });
     ping.type = 'sine';
     ping.frequency.setValueAtTime(f0 * 4, time);
     const pingGain = ctx.createGain();
@@ -375,5 +400,5 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc.start(time); ping.start(time);
     osc.stop(time + 0.5); ping.stop(time + 0.05);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, bendTargets);
 };
