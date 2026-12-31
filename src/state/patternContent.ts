@@ -1,4 +1,4 @@
-import type { Channel, Note, Pattern, PatternChannelContent, PlaylistClip, ProjectState } from '../types/daw';
+import type { Channel, Note, Pattern, PatternChannelContent, PitchBendLaneEvent, PlaylistClip, ProjectState } from '../types/daw';
 import type { ProjectHistory } from './projectHistory';
 
 /**
@@ -39,6 +39,8 @@ import type { ProjectHistory } from './projectHistory';
 export interface ResolvedPatternContent {
   readonly steps: readonly boolean[];
   readonly notes: readonly Note[];
+  /** Channel-wide pitch-bend lane, sorted by step; empty = centre throughout. */
+  readonly pitchBendEvents: readonly PitchBendLaneEvent[];
 }
 
 /**
@@ -51,6 +53,7 @@ export const EMPTY_PATTERN_STEP_CELLS = 16;
 const EMPTY_CONTENT: ResolvedPatternContent = Object.freeze({
   steps: Object.freeze([]) as readonly boolean[],
   notes: Object.freeze([]) as readonly Note[],
+  pitchBendEvents: Object.freeze([]) as readonly PitchBendLaneEvent[],
 });
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -61,6 +64,83 @@ const copySteps = (steps: unknown): boolean[] =>
 
 const copyNotes = (notes: unknown): Note[] =>
   (Array.isArray(notes) ? notes.filter(isRecord).map(note => ({ ...(note as unknown as Note) })) : []);
+
+/**
+ * Hard bound on stored pitch-bend events per lane. The recorder's bounded
+ * reservoir guarantees this during capture; the sanitizer enforces it again
+ * at every persistence boundary so no loaded document can exceed it.
+ */
+export const MAX_PITCH_BEND_EVENTS_PER_LANE = 1024;
+
+const isCleanPitchBendLane = (value: unknown): value is PitchBendLaneEvent[] =>
+  Array.isArray(value)
+  && value.length <= MAX_PITCH_BEND_EVENTS_PER_LANE
+  && value.every((event, index) =>
+    isRecord(event)
+    && typeof event.step === 'number' && Number.isFinite(event.step) && event.step >= 0
+    && typeof event.value === 'number' && Number.isFinite(event.value)
+    && event.value >= -1 && event.value <= 1
+    && (index === 0 || event.step > (value[index - 1] as PitchBendLaneEvent).step));
+
+/** Even decimation to `cap` events, always keeping the first and last event. */
+const decimatePitchBendLane = (events: PitchBendLaneEvent[], cap: number): PitchBendLaneEvent[] => {
+  if (events.length <= cap) return events;
+  const kept: PitchBendLaneEvent[] = [];
+  let lastIndex = -1;
+  for (let i = 0; i < cap; i++) {
+    const index = Math.round((i * (events.length - 1)) / (cap - 1));
+    if (index !== lastIndex) kept.push(events[index]);
+    lastIndex = index;
+  }
+  return kept;
+};
+
+/**
+ * Persistence-boundary repair for one pitch-bend lane: non-finite or
+ * negative-step events are dropped, values clamp to [-1, 1], events sort by
+ * step with same-step last-wins, and the result is capped at
+ * `MAX_PITCH_BEND_EVENTS_PER_LANE`. A lane that is already clean is returned
+ * by reference, preserving this module's lossless-load invariant.
+ */
+export const sanitizePitchBendEvents = (input: unknown): PitchBendLaneEvent[] => {
+  if (!Array.isArray(input)) return [];
+  if (isCleanPitchBendLane(input)) return input;
+  const byStep = new Map<number, number>();
+  for (const event of input) {
+    if (!isRecord(event)) continue;
+    const { step, value } = event;
+    if (typeof step !== 'number' || !Number.isFinite(step) || step < 0) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+    byStep.set(step, Math.max(-1, Math.min(1, value)));
+  }
+  const sorted = [...byStep.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([step, value]) => ({ step, value }));
+  return decimatePitchBendLane(sorted, MAX_PITCH_BEND_EVENTS_PER_LANE);
+};
+
+/** Deep copy of a (possibly malformed) lane: sanitized, fresh event objects. */
+const copyPitchBendEvents = (input: unknown): PitchBendLaneEvent[] =>
+  sanitizePitchBendEvents(input).map(event => ({ step: event.step, value: event.value }));
+
+/**
+ * Step-hold pitch-bend value at a pattern-relative step: the last event at or
+ * before `step`, or centre (0) before the first event. Expects a sanitized
+ * (sorted) lane, as every resolved lane is.
+ */
+export const pitchBendValueAt = (
+  events: readonly PitchBendLaneEvent[] | undefined,
+  step: number,
+): number => {
+  if (!events || events.length === 0 || !Number.isFinite(step)) return 0;
+  if (step < 0) return 0;
+  let value = 0;
+  for (const event of events) {
+    if (event.step > step) break;
+    value = event.value;
+  }
+  return value;
+};
 
 const emptySteps = (): boolean[] => new Array<boolean>(EMPTY_PATTERN_STEP_CELLS).fill(false);
 
@@ -81,12 +161,13 @@ export const hasStoredPatternContent = (
  */
 export const resolvePatternChannelContent = (
   pattern: Pattern | undefined,
-  channel: Pick<Channel, 'id' | 'steps' | 'notes'>
+  channel: Pick<Channel, 'id' | 'steps' | 'notes' | 'pitchBendEvents'>
 ): ResolvedPatternContent => {
   if (!hasStoredPatternContent(pattern)) {
     return {
       steps: Array.isArray(channel.steps) ? channel.steps : EMPTY_CONTENT.steps,
       notes: Array.isArray(channel.notes) ? channel.notes : EMPTY_CONTENT.notes,
+      pitchBendEvents: Array.isArray(channel.pitchBendEvents) ? channel.pitchBendEvents : EMPTY_CONTENT.pitchBendEvents,
     };
   }
   const entry = pattern.channelContent.find(candidate => isRecord(candidate) && candidate.channelId === channel.id);
@@ -94,6 +175,7 @@ export const resolvePatternChannelContent = (
   return {
     steps: Array.isArray(entry.steps) ? entry.steps : EMPTY_CONTENT.steps,
     notes: Array.isArray(entry.notes) ? entry.notes : EMPTY_CONTENT.notes,
+    pitchBendEvents: Array.isArray(entry.pitchBendEvents) ? entry.pitchBendEvents : EMPTY_CONTENT.pitchBendEvents,
   };
 };
 
@@ -138,14 +220,27 @@ export const withPatternChannelContent = (channel: Channel, content: ResolvedPat
   ...channel,
   steps: content.steps as boolean[],
   notes: content.notes as Note[],
+  pitchBendEvents: content.pitchBendEvents as PitchBendLaneEvent[],
 });
+
+/** One stored entry with a deep-copied lane (omitted when the lane is empty/absent). */
+const withCopiedLane = (entry: PatternChannelContent, lane: unknown): PatternChannelContent => {
+  const copied = copyPitchBendEvents(lane);
+  return copied.length > 0 ? { ...entry, pitchBendEvents: copied } : entry;
+};
 
 /** Deep copy of every channel's live content, one entry per channel. */
 const captureLiveContent = (channels: readonly Channel[]): PatternChannelContent[] =>
-  channels.map(channel => ({ channelId: channel.id, steps: copySteps(channel.steps), notes: copyNotes(channel.notes) }));
+  channels.map(channel => withCopiedLane(
+    { channelId: channel.id, steps: copySteps(channel.steps), notes: copyNotes(channel.notes) },
+    channel.pitchBendEvents,
+  ));
 
 const copyEntries = (entries: readonly PatternChannelContent[]): PatternChannelContent[] =>
-  entries.map(entry => ({ channelId: entry.channelId, steps: copySteps(entry.steps), notes: copyNotes(entry.notes) }));
+  entries.map(entry => withCopiedLane(
+    { channelId: entry.channelId, steps: copySteps(entry.steps), notes: copyNotes(entry.notes) },
+    entry.pitchBendEvents,
+  ));
 
 /** Channels whose live content becomes `entries`; a channel without an entry becomes empty. */
 const loadContentIntoChannels = (
@@ -153,11 +248,15 @@ const loadContentIntoChannels = (
   entries: readonly PatternChannelContent[] | undefined
 ): Channel[] => channels.map(channel => {
   const entry = entries?.find(candidate => candidate.channelId === channel.id);
-  return {
+  const next: Channel = {
     ...channel,
     steps: entry ? copySteps(entry.steps) : emptySteps(),
     notes: entry ? copyNotes(entry.notes) : [],
   };
+  const lane = entry ? copyPitchBendEvents(entry.pitchBendEvents) : [];
+  if (lane.length > 0) next.pitchBendEvents = lane;
+  else delete next.pitchBendEvents;
+  return next;
 });
 
 const withoutStoredContent = (pattern: Pattern): Pattern => {
@@ -171,7 +270,8 @@ const isValidEntry = (entry: unknown): entry is PatternChannelContent =>
   && Array.isArray(entry.steps)
   && entry.steps.every(cell => typeof cell === 'boolean')
   && Array.isArray(entry.notes)
-  && entry.notes.every(isRecord);
+  && entry.notes.every(isRecord)
+  && (entry.pitchBendEvents === undefined || isCleanPitchBendLane(entry.pitchBendEvents));
 
 /**
  * Stored entries the project can use: malformed entries are repaired (cells
@@ -200,7 +300,10 @@ export const sanitizePatternChannelContent = (
     if (!isRecord(entry) || typeof entry.channelId !== 'string') continue;
     if (!channelIds.has(entry.channelId) || seen.has(entry.channelId)) continue;
     seen.add(entry.channelId);
-    sanitized.push({ channelId: entry.channelId, steps: copySteps(entry.steps), notes: copyNotes(entry.notes) });
+    sanitized.push(withCopiedLane(
+      { channelId: entry.channelId, steps: copySteps(entry.steps), notes: copyNotes(entry.notes) },
+      (entry as { pitchBendEvents?: unknown }).pitchBendEvents,
+    ));
   }
   return sanitized;
 };
@@ -221,11 +324,23 @@ export const sanitizePatternChannelContent = (
  *   content.
  */
 export const normalizePatternContentModel = (state: ProjectState): ProjectState => {
-  if (!Array.isArray(state.patterns) || state.patterns.length === 0) return state;
-  const channels = Array.isArray(state.channels) ? state.channels : [];
-  const channelIds = new Set(channels.map(channel => channel?.id).filter((id): id is string => typeof id === 'string'));
+  const rawChannels = Array.isArray(state.channels) ? state.channels : [];
+  const channelIds = new Set(rawChannels.map(channel => channel?.id).filter((id): id is string => typeof id === 'string'));
 
   let changed = false;
+  // Live (selected-pattern) lanes are sanitized at the same boundary — also
+  // when there are no patterns to normalize. Clean lanes keep their
+  // reference, so a document this model wrote is unchanged.
+  const channels = rawChannels.map(channel => {
+    if (!isRecord(channel) || channel.pitchBendEvents === undefined) return channel;
+    const sanitized = sanitizePitchBendEvents(channel.pitchBendEvents);
+    if (sanitized === channel.pitchBendEvents) return channel;
+    changed = true;
+    return { ...channel, pitchBendEvents: sanitized };
+  });
+  if (!Array.isArray(state.patterns) || state.patterns.length === 0) {
+    return changed ? { ...state, channels } : state;
+  }
   let patterns = state.patterns.map(pattern => {
     if (!isRecord(pattern) || !('channelContent' in pattern)) return pattern;
     if (!Array.isArray(pattern.channelContent)) {
@@ -385,7 +500,11 @@ export const addEmptyPatternToProjectState = (state: ProjectState, pattern: Patt
   return {
     ...base,
     patterns: [...storeLiveContentOnSelected(base), created],
-    channels: base.channels.map(channel => ({ ...channel, steps: emptySteps(), notes: [] })),
+    channels: base.channels.map(channel => {
+      const cleared: Channel = { ...channel, steps: emptySteps(), notes: [] };
+      delete cleared.pitchBendEvents;
+      return cleared;
+    }),
     selectedPatternId: created.id,
   };
 };
@@ -410,7 +529,10 @@ export const clonePatternInProjectState = (
 
   const sourceContent = base.channels.map(channel => {
     const content = resolvePatternChannelContent(source, channel);
-    return { channelId: channel.id, steps: copySteps(content.steps), notes: copyNotes(content.notes) };
+    return withCopiedLane(
+      { channelId: channel.id, steps: copySteps(content.steps), notes: copyNotes(content.notes) },
+      content.pitchBendEvents,
+    );
   });
   const clone: Pattern = { ...withoutStoredContent(pattern), lengthSteps: source.lengthSteps };
   return {
@@ -432,7 +554,7 @@ export const updatePatternChannelContentInProjectState = (
   state: ProjectState,
   patternId: string,
   channelId: string,
-  update: (current: ResolvedPatternContent) => Partial<Pick<PatternChannelContent, 'steps' | 'notes'>>
+  update: (current: ResolvedPatternContent) => Partial<Pick<PatternChannelContent, 'steps' | 'notes' | 'pitchBendEvents'>>
 ): ProjectState => {
   const pattern = state.patterns.find(candidate => candidate.id === patternId);
   const channel = state.channels.find(candidate => candidate.id === channelId);
@@ -442,14 +564,28 @@ export const updatePatternChannelContentInProjectState = (
   const next = update(current);
   const steps = next.steps ?? copySteps(current.steps);
   const notes = next.notes ?? copyNotes(current.notes);
+  // A lane the update does not mention is preserved exactly (deep-copied);
+  // a mentioned lane is sanitized. An empty result omits the field, which
+  // resolves to the same empty lane.
+  const lane = next.pitchBendEvents !== undefined
+    ? sanitizePitchBendEvents(next.pitchBendEvents)
+    : copyPitchBendEvents(current.pitchBendEvents);
 
   if (!hasStoredPatternContent(pattern)) {
     return {
       ...state,
-      channels: state.channels.map(candidate => (candidate.id === channelId ? { ...candidate, steps, notes } : candidate)),
+      channels: state.channels.map(candidate => {
+        if (candidate.id !== channelId) return candidate;
+        const updated: Channel = { ...candidate, steps, notes };
+        if (lane.length > 0) updated.pitchBendEvents = lane;
+        else delete updated.pitchBendEvents;
+        return updated;
+      }),
     };
   }
-  const entry: PatternChannelContent = { channelId, steps, notes };
+  const entry: PatternChannelContent = lane.length > 0
+    ? { channelId, steps, notes, pitchBendEvents: lane }
+    : { channelId, steps, notes };
   const entries = pattern.channelContent.some(candidate => candidate.channelId === channelId)
     ? pattern.channelContent.map(candidate => (candidate.channelId === channelId ? entry : candidate))
     : [...pattern.channelContent, entry];
@@ -492,7 +628,7 @@ export const countProjectNotes = (patterns: readonly Pattern[], channels: readon
 /** Pattern clip as the selection-neutral view describes it: by the content it plays. */
 export type SelectionNeutralClip =
   | PlaylistClip
-  | (Omit<PlaylistClip, 'patternId'> & { patternId?: string; playsContent: { steps: boolean[]; notes: Note[] } | PatternChannelContent[] | null });
+  | (Omit<PlaylistClip, 'patternId'> & { patternId?: string; playsContent: { steps: boolean[]; notes: Note[]; pitchBendEvents: PitchBendLaneEvent[] } | PatternChannelContent[] | null });
 
 export interface SelectionNeutralPatternView {
   patterns: Array<Omit<Pattern, 'channelContent'> & { content: PatternChannelContent[] }>;
@@ -521,11 +657,18 @@ export const resolveSelectionNeutralPatternView = (state: ProjectState): Selecti
       ...withoutStoredContent(pattern),
       content: channels.map(channel => {
         const content = resolvePatternChannelContent(pattern, channel);
-        return { channelId: channel.id, steps: copySteps(content.steps), notes: copyNotes(content.notes) };
+        return withCopiedLane(
+          { channelId: channel.id, steps: copySteps(content.steps), notes: copyNotes(content.notes) },
+          content.pitchBendEvents,
+        );
       }),
     })),
     channels: selectedExists
-      ? channels.map(channel => ({ ...channel, steps: [], notes: [] }))
+      ? channels.map(channel => {
+        const stripped: Channel = { ...channel, steps: [], notes: [] };
+        delete stripped.pitchBendEvents;
+        return stripped;
+      })
       : channels,
     playlistClips: clips.map((clip): SelectionNeutralClip => {
       if (clip?.type !== 'pattern') return clip;
@@ -533,14 +676,19 @@ export const resolveSelectionNeutralPatternView = (state: ProjectState): Selecti
       if (isFullPatternPlaylistClip(clip)) {
         return { ...rest, patternId: clip.patternId, playsContent: resolvePlaylistClipChannels(patterns, clip, channels).map(channel => {
           const content = resolveClipChannelContent(patterns, clip, channel);
-          return { channelId: channel.id, steps: copySteps(content.steps), notes: copyNotes(content.notes) };
+          return withCopiedLane(
+            { channelId: channel.id, steps: copySteps(content.steps), notes: copyNotes(content.notes) },
+            content.pitchBendEvents,
+          );
         }) };
       }
       const channel = channels.find(candidate => candidate.id === clip.channelId);
       const content = channel ? resolveClipChannelContent(patterns, clip, channel) : undefined;
       return {
         ...rest,
-        playsContent: content ? { steps: copySteps(content.steps), notes: copyNotes(content.notes) } : null,
+        playsContent: content
+          ? { steps: copySteps(content.steps), notes: copyNotes(content.notes), pitchBendEvents: copyPitchBendEvents(content.pitchBendEvents) }
+          : null,
       };
     }),
   };

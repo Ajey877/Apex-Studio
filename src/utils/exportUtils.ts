@@ -342,7 +342,7 @@ function buildMidiTrack(
       const clipChannel = withPatternChannelContent(channel, resolveClipChannelContent(context?.patterns, clip, channel));
       const loopLength = Math.max(1, resolvePlaylistClipLoopLengthSteps(context?.patterns, clip, channel, resolvedMeter));
       if (isFullPatternPlaylistClip(clip)) {
-        for (const event of fullPatternEventsInWindow(channel, clipChannel, clip, loopLength, stepsBar, 0, windowTicks / TICKS_PER_STEP)) {
+        for (const event of fullPatternEventsInWindow(channel, { steps: clipChannel.steps, notes: clipChannel.notes, pitchBendEvents: clipChannel.pitchBendEvents ?? [] }, clip, loopLength, stepsBar, 0, windowTicks / TICKS_PER_STEP)) {
           emitAtStep(event.step, { relStep: event.note.start, pitch: event.note.pitch, durationSteps: event.note.duration, velocity: event.note.velocity });
         }
         continue;

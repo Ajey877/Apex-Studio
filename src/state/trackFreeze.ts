@@ -78,8 +78,12 @@ export const CHANNEL_FREEZE_BAKED_AUTOMATION_TARGETS: readonly AutomationTargetT
  * content of whichever pattern is selected; the fingerprint reads content per
  * clip instead, so merely selecting another pattern does not look like an edit.
  */
+// `pitchBendEvents` is excluded here: the lane enters the fingerprint only
+// through each pattern clip's resolved content, and only when non-empty.
+// An empty lane is therefore identical to an absent lane, and projects
+// without pitch-bend data keep their exact pre-lane fingerprint.
 const CHANNEL_FIELDS_OUTSIDE_FREEZE: ReadonlySet<string> = new Set([
-  'id', 'name', 'color', 'mute', 'solo', 'mixerTrackId', 'steps', 'notes', 'midiOutput', 'freeze',
+  'id', 'name', 'color', 'mute', 'solo', 'mixerTrackId', 'steps', 'notes', 'pitchBendEvents', 'midiOutput', 'freeze',
 ]);
 
 /** The timeline a freeze is rendered from / compared against. */
@@ -233,7 +237,7 @@ export const computeChannelFreezeFingerprint = (
   const mutes = mutedLanes(source.playlistTracks);
   const patternClips = audiblePatternClips(channel, source).map(clip => {
     const content = resolveClipChannelContent(source.patterns, clip, channel);
-    return {
+    const clipPayload = {
       startBar: clip.startBar,
       lengthBars: clip.lengthBars,
       offsetSteps: finite(clip.offsetSteps, 0),
@@ -242,6 +246,13 @@ export const computeChannelFreezeFingerprint = (
       steps: content.steps.map(cell => (cell === true ? 1 : 0)).join(''),
       notes: content.notes.map(note => stableStringify(note, NOTE_FIELDS_OUTSIDE_FREEZE)),
     };
+    // The lane is baked into frozen audio from S2 on (voices bend with it),
+    // so a non-empty lane edit must stale the freeze exactly like a note
+    // edit. The field is added only when the resolved lane has events, so
+    // no-bend clips keep their exact pre-lane fingerprint representation.
+    return content.pitchBendEvents.length > 0
+      ? { ...clipPayload, pitchBendEvents: content.pitchBendEvents.map(event => ({ step: event.step, value: event.value })) }
+      : clipPayload;
   });
   const automation = source.clips
     .filter(clip => automationClipIsBakedIntoChannel(clip, channel)

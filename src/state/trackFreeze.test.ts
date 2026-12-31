@@ -89,6 +89,7 @@ test('10H: everything baked into the freeze makes it stale when edited', () => {
     ['channel volume', editChannel(state, 'lead', { volume: lead.volume * 0.5 })],
     ['channel pan', editChannel(state, 'lead', { pan: 0.4 })],
     ['channel pitch', editChannel(state, 'lead', { pitch: 3 })],
+    ['a pitch-bend lane edit', editChannel(state, 'lead', { pitchBendEvents: [{ step: 0, value: 0.5 }, { step: 8, value: -0.25 }] })],
     ['instrument type', editChannel(state, 'lead', { instrumentType: lead.instrumentType === 'fmsynth' ? 'minisynth' : 'fmsynth' })],
     ['synth parameters', editChannel(state, 'lead', { synthParams: { ...(lead.synthParams as object), filterCutoff: 1234 } } as Partial<Channel>)],
     ['clip position', editClip(state, 'lead-a', { startBar: 1 })],
@@ -107,6 +108,18 @@ test('10H: everything baked into the freeze makes it stale when edited', () => {
     ['external-MIDI-only mode', editChannel(state, 'lead', { midiOutput: { mode: 'external' } } as Partial<Channel>)],
   ];
   for (const [what, edited] of baked) assert.equal(status(edited), 'stale', what);
+});
+
+test('10H: an empty pitch-bend lane keeps the pre-lane fingerprint; a non-empty lane stales', () => {
+  const state = frozenProject();
+  const withEmpty = editChannel(state, 'lead', { pitchBendEvents: [] });
+  assert.equal(fingerprint(withEmpty), fingerprint(state), 'empty lane fingerprints identically to an absent lane');
+  assert.equal(status(withEmpty), 'frozen', 'a freeze recorded before lanes existed still matches');
+  assert.equal(
+    status(editChannel(state, 'lead', { pitchBendEvents: [{ step: 0, value: 0.5 }] })),
+    'stale',
+    'a non-empty lane edit invalidates the freeze',
+  );
 });
 
 test('10H: everything that stays live leaves the freeze valid', () => {

@@ -33,12 +33,18 @@ import {
   countProjectNotes,
   ensureIndependentPatterns,
   hasStoredPatternContent,
+  MAX_PITCH_BEND_EVENTS_PER_LANE,
   normalizePatternContentModel,
+  pitchBendValueAt,
   removeChannelFromPatternContent,
   resolveClipChannelContent,
   resolvePatternChannelContent,
+  resolveSelectionNeutralPatternView,
+  sanitizePatternChannelContent,
+  sanitizePitchBendEvents,
   selectPatternInHistory,
   selectPatternInProjectState,
+  updatePatternChannelContentInProjectState,
 } from './patternContent';
 import { createDefaultProjectState, deleteChannelFromProjectState, normalizeProjectState } from './projectState';
 import { addPatternToProjectState, updateChannelInProjectState } from './projectMutations';
@@ -711,5 +717,188 @@ describe('Full-pattern references survive editing, history and persistence', () 
     assert.notEqual(getProjectFingerprint(state), getProjectFingerprint(changed));
     assert.equal(getProjectFingerprint(selectPatternInProjectState(addPatternToProjectState(state, pattern('second')), 'pat-1')),
       getProjectFingerprint(addPatternToProjectState(state, pattern('second'))));
+  });
+});
+
+describe('Pitch-bend lane: schema, sanitization and pattern plumbing (S1)', () => {
+  const lane = [
+    { step: 0, value: -0.5 },
+    { step: 4, value: 0.25 },
+    { step: 8, value: 1 },
+  ];
+
+  it('sanitizePitchBendEvents clamps, sorts, drops invalid events and dedupes same-step last-wins', () => {
+    const sanitized = sanitizePitchBendEvents([
+      { step: 4, value: 9 },
+      { step: 0, value: -9 },
+      { step: 4, value: 0.5 },
+      { step: -1, value: 1 },
+      { step: Number.NaN, value: 0 },
+      { step: 2, value: Number.POSITIVE_INFINITY },
+      'garbage',
+      null,
+    ]);
+    assert.deepEqual(sanitized, [
+      { step: 0, value: -1 },
+      { step: 4, value: 0.5 },
+    ]);
+    assert.deepEqual(sanitizePitchBendEvents('nope'), []);
+    assert.deepEqual(sanitizePitchBendEvents(undefined), []);
+  });
+
+  it('a clean lane is returned by reference and an oversized lane is capped preserving first/last', () => {
+    const clean = [{ step: 0, value: 0 }, { step: 1.5, value: -1 }];
+    assert.equal(sanitizePitchBendEvents(clean), clean);
+
+    const oversized = Array.from({ length: MAX_PITCH_BEND_EVENTS_PER_LANE + 6 }, (_, i) => (
+      { step: i, value: i % 2 === 0 ? -1 : 1 }
+    ));
+    const capped = sanitizePitchBendEvents(oversized);
+    assert.equal(capped.length, MAX_PITCH_BEND_EVENTS_PER_LANE);
+    assert.deepEqual(capped[0], oversized[0]);
+    assert.deepEqual(capped[capped.length - 1], oversized[oversized.length - 1]);
+  });
+
+  it('pitchBendValueAt is step-hold with centre before the first event', () => {
+    assert.equal(pitchBendValueAt(lane, -1), 0);
+    assert.equal(pitchBendValueAt(lane, 0), -0.5);
+    assert.equal(pitchBendValueAt(lane, 3.9), -0.5);
+    assert.equal(pitchBendValueAt(lane, 4), 0.25);
+    assert.equal(pitchBendValueAt(lane, 100), 1);
+    assert.equal(pitchBendValueAt(undefined, 4), 0);
+    assert.equal(pitchBendValueAt([], 4), 0);
+  });
+
+  it('the live lane is captured on select-away, cleared in the new pattern and restored on return', () => {
+    const state = baseState();
+    state.channels[0].pitchBendEvents = structuredClone(lane);
+    const after = addPatternToProjectState(state, pattern('pat-2', 'Pattern 2'));
+
+    assert.equal(after.selectedPatternId, 'pat-2');
+    assert.equal(channelById(after, 'ch-1').pitchBendEvents, undefined, 'new pattern starts with no lane');
+    const stored = patternById(after, 'pat-1').channelContent?.find(e => e.channelId === 'ch-1');
+    assert.deepEqual(stored?.pitchBendEvents, lane, 'outgoing pattern stored the lane');
+
+    const back = selectPatternInProjectState(after, 'pat-1');
+    const liveLane = channelById(back, 'ch-1').pitchBendEvents;
+    assert.deepEqual(liveLane, lane, 'returning restores the lane exactly');
+    assert.notEqual(liveLane, stored?.pitchBendEvents, 'live lane is a copy, not the stored array');
+    assert.notEqual(liveLane?.[0], stored?.pitchBendEvents?.[0], 'lane events are deep-copied');
+  });
+
+  it('clone pattern copies the lane exactly and independently', () => {
+    const state = baseState();
+    state.channels[0].pitchBendEvents = structuredClone(lane);
+    const cloned = clonePatternInProjectState(state, 'pat-1', pattern('clone'));
+    assert.equal(cloned.selectedPatternId, 'clone');
+    assert.deepEqual(channelById(cloned, 'ch-1').pitchBendEvents, lane);
+
+    const liveLane = channelById(cloned, 'ch-1').pitchBendEvents;
+    assert.ok(liveLane);
+    liveLane[0].value = 0.99;
+    const sourceLane = patternById(cloned, 'pat-1').channelContent?.find(e => e.channelId === 'ch-1')?.pitchBendEvents;
+    assert.deepEqual(sourceLane, lane, 'editing the clone lane never touches the source pattern');
+  });
+
+  it('a notes-only content update preserves the lane; a lane update is sanitized (live and stored paths)', () => {
+    const state = baseState();
+    state.channels[0].pitchBendEvents = structuredClone(lane);
+
+    const notesOnly = updatePatternChannelContentInProjectState(state, 'pat-1', 'ch-1', () => ({ notes: [] }));
+    assert.deepEqual(channelById(notesOnly, 'ch-1').pitchBendEvents, lane, 'live notes-only update keeps the lane');
+
+    const laneUpdate = updatePatternChannelContentInProjectState(state, 'pat-1', 'ch-1', () => ({
+      pitchBendEvents: [{ step: 2, value: 2 }, { step: 1, value: -2 }],
+    }));
+    assert.deepEqual(channelById(laneUpdate, 'ch-1').pitchBendEvents, [{ step: 1, value: -1 }, { step: 2, value: 1 }]);
+
+    const switched = addPatternToProjectState(state, pattern('pat-2', 'Pattern 2'));
+    const storedNotesOnly = updatePatternChannelContentInProjectState(switched, 'pat-1', 'ch-1', () => ({ notes: [] }));
+    const storedLane = patternById(storedNotesOnly, 'pat-1').channelContent?.find(e => e.channelId === 'ch-1')?.pitchBendEvents;
+    assert.deepEqual(storedLane, lane, 'stored notes-only update keeps the lane');
+  });
+
+  it('normalize repairs malformed stored and live lanes and leaves a clean document untouched', () => {
+    const state = baseState();
+    state.channels[0].pitchBendEvents = structuredClone(lane);
+    assert.equal(normalizePatternContentModel(state), state, 'clean document returns by reference');
+
+    const withStored = addPatternToProjectState(state, pattern('pat-2', 'Pattern 2'));
+    const entry = patternById(withStored, 'pat-1').channelContent?.find(e => e.channelId === 'ch-1');
+    assert.ok(entry);
+    entry.pitchBendEvents = [
+      { step: 4, value: 9 },
+      { step: 0, value: -9 },
+      { step: 4, value: 0.5 },
+      { step: -2, value: 1 },
+    ] as never;
+    const repaired = normalizePatternContentModel(withStored);
+    assert.deepEqual(
+      patternById(repaired, 'pat-1').channelContent?.find(e => e.channelId === 'ch-1')?.pitchBendEvents,
+      [{ step: 0, value: -1 }, { step: 4, value: 0.5 }],
+      'malformed stored lane sanitized at the boundary',
+    );
+
+    const liveGarbage = baseState();
+    liveGarbage.channels[0].pitchBendEvents = 'garbage' as never;
+    const liveRepaired = normalizePatternContentModel(liveGarbage);
+    assert.deepEqual(channelById(liveRepaired, 'ch-1').pitchBendEvents, [], 'malformed live lane sanitized');
+  });
+
+  it('normalize sanitizes live lanes with no patterns, preserving reference identity when clean', () => {
+    const malformed = baseState();
+    malformed.patterns = [];
+    malformed.channels[0].pitchBendEvents = [{ step: 4, value: 9 }, { step: 0, value: -9 }] as never;
+    const repaired = normalizePatternContentModel(malformed);
+    assert.notEqual(repaired, malformed);
+    assert.deepEqual(repaired.patterns, []);
+    assert.deepEqual(channelById(repaired, 'ch-1').pitchBendEvents, [{ step: 0, value: -1 }, { step: 4, value: 1 }]);
+
+    const absent = baseState();
+    absent.patterns = undefined as never;
+    absent.channels[0].pitchBendEvents = [{ step: 3, value: 2 }] as never;
+    assert.deepEqual(channelById(normalizePatternContentModel(absent), 'ch-1').pitchBendEvents, [{ step: 3, value: 1 }]);
+
+    const clean = baseState();
+    clean.patterns = [];
+    clean.channels[0].pitchBendEvents = structuredClone(lane);
+    assert.equal(normalizePatternContentModel(clean), clean, 'clean empty-patterns document returns by reference');
+
+    const cleanAbsent = baseState();
+    cleanAbsent.patterns = undefined as never;
+    assert.equal(normalizePatternContentModel(cleanAbsent), cleanAbsent);
+  });
+
+  it('sanitizePatternChannelContent repairs lanes inside malformed entries', () => {
+    const sanitized = sanitizePatternChannelContent([
+      { channelId: 'ch-1', steps: [true], notes: [], pitchBendEvents: [{ step: 3, value: 7 }, { step: 1, value: -7 }] },
+      { channelId: 'missing', steps: [], notes: [], pitchBendEvents: lane },
+    ], new Set(['ch-1']));
+    assert.deepEqual(sanitized, [
+      { channelId: 'ch-1', steps: [true], notes: [], pitchBendEvents: [{ step: 1, value: -1 }, { step: 3, value: 1 }] },
+    ]);
+  });
+
+  it('resolved content and the selection-neutral view carry the lane; fingerprints track it selection-independently', () => {
+    const state = baseState();
+    state.channels[0].pitchBendEvents = structuredClone(lane);
+
+    const resolved = resolvePatternChannelContent(state.patterns[0], state.channels[0]);
+    assert.deepEqual(resolved.pitchBendEvents, lane);
+
+    const view = resolveSelectionNeutralPatternView(state);
+    const viewEntry = view.patterns.find(p => p.id === 'pat-1')?.content.find(e => e.channelId === 'ch-1');
+    assert.deepEqual(viewEntry?.pitchBendEvents, lane, 'selection-neutral pattern content carries the lane');
+    for (const channel of view.channels) assert.equal(channel.pitchBendEvents, undefined);
+
+    const edited = updateChannelInProjectState(state, 'ch-1', { pitchBendEvents: [{ step: 0, value: 0.75 }] });
+    assert.notEqual(getProjectFingerprint(edited), getProjectFingerprint(state), 'a lane edit is real work');
+
+    const withSecond = addPatternToProjectState(state, pattern('pat-2', 'Pattern 2'));
+    assert.equal(
+      getProjectFingerprint(selectPatternInProjectState(withSecond, 'pat-1')),
+      getProjectFingerprint(withSecond),
+      'lane fingerprint is independent of which pattern is selected',
+    );
   });
 });
