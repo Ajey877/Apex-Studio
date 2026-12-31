@@ -19,7 +19,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { audioEngine } from './audioEngine';
-import type { InstrumentVoiceHandle } from './instrumentRegistry';
+import type { InstrumentVoiceHandle, InstrumentVoiceRenderer } from './instrumentRegistry';
 import { createDefaultProjectState } from '../state/projectState';
 import type { Channel, Note } from '../types/daw';
 import { renderSubtractiveSynthVoice } from './instruments/subtractiveSynth';
@@ -28,8 +28,14 @@ import { renderFmSynthVoice } from './instruments/fmSynth';
 import { renderIndependentPluckVoice } from './instruments/independentPluck';
 import { renderSamplerVoice } from './instruments/sampler';
 import { renderDrumPadVoice } from './instruments/drumPad';
-import { renderAcid303Voice, renderVoxChoirVoice } from './instruments/legacySynth';
-import { renderGrandPianoVoice } from './instruments/legacyAcoustic';
+import {
+  renderAcid303Voice, renderReeseBassVoice, render808SubVoice, renderSupersawVoice,
+  renderAmbientPadVoice, renderVoxChoirVoice, renderChiptuneVoice,
+} from './instruments/legacySynth';
+import {
+  renderGrandPianoVoice, renderRhodesVoice, renderOrganVoice, renderPluckedGuitarVoice,
+  renderStringsVoice, renderPizzicatoVoice, renderBrassVoice, renderMarimbaVoice,
+} from './instruments/legacyAcoustic';
 import { renderLegacyDrumVoice } from './instruments/legacyDrum';
 import { DEFAULT_WAVETABLE_PARAMETERS } from './wavetableTables';
 import {
@@ -49,22 +55,88 @@ interface ParamEvent {
   time: number;
 }
 
+interface TimelineEvent {
+  op: 'set' | 'linear' | 'exponential';
+  value: number;
+  time: number;
+  seq: number;
+}
+
+/**
+ * Timeline-faithful AudioParam double (S2 correction): `.value` is the value
+ * at the context's current time given the scheduled events — a FUTURE
+ * setValueAtTime/ramp does not change `.value` until its time arrives.
+ * (An immediate-assignment double would hide exactly the class of bug where
+ * a bend base is re-discovered from `.value` after future events were
+ * scheduled.) Direct `.value` assignment mirrors WebAudio: events at/after
+ * now are cancelled and the new value applies from now. The shared `log`
+ * remains append-only so tests can assert the full call history, including
+ * events a later cancel removed from the effective timeline.
+ */
 class RecParam {
-  value = 0;
+  private readonly timeline: TimelineEvent[] = [];
+  private seq = 0;
+  private intrinsic = 0;
+
   constructor(
     private readonly log: ParamEvent[],
     private readonly nodeId: number,
     private readonly name: string,
+    private readonly now: () => number,
   ) {}
+
+  get value(): number {
+    return this.valueAt(this.now());
+  }
+
+  set value(next: number) {
+    const at = this.now();
+    this.removeFrom(at);
+    this.timeline.push({ op: 'set', value: next, time: at, seq: this.seq++ });
+    this.intrinsic = next;
+    this.log.push({ nodeId: this.nodeId, param: this.name, op: 'set', value: next, time: at });
+  }
+
   private record(op: ParamEvent['op'], value: number, time: number) {
-    this.value = value;
+    if (op !== 'cancel') {
+      this.timeline.push({ op: op as TimelineEvent['op'], value, time, seq: this.seq++ });
+    }
     this.log.push({ nodeId: this.nodeId, param: this.name, op, value, time });
   }
+
   setValueAtTime(value: number, time = 0) { this.record('set', value, time); }
   linearRampToValueAtTime(value: number, time = 0) { this.record('linear', value, time); }
   exponentialRampToValueAtTime(value: number, time = 0) { this.record('exponential', value, time); }
+
   cancelScheduledValues(time = 0) {
+    this.removeFrom(time);
     this.log.push({ nodeId: this.nodeId, param: this.name, op: 'cancel', value: 0, time });
+  }
+
+  private removeFrom(time: number) {
+    for (let i = this.timeline.length - 1; i >= 0; i--) {
+      if (this.timeline[i].time >= time) this.timeline.splice(i, 1);
+    }
+  }
+
+  private valueAt(t: number): number {
+    let current = this.intrinsic;
+    let prev: TimelineEvent | null = null;
+    const events = [...this.timeline].sort((a, b) => a.time - b.time || a.seq - b.seq);
+    for (const ev of events) {
+      if (ev.time > t) {
+        if (prev && ev.op !== 'set' && ev.time > prev.time) {
+          const p = (t - prev.time) / (ev.time - prev.time);
+          current = ev.op === 'linear'
+            ? prev.value + (ev.value - prev.value) * p
+            : prev.value * Math.pow(ev.value / prev.value, p);
+        }
+        break;
+      }
+      current = ev.value;
+      prev = ev;
+    }
+    return current;
   }
 }
 
@@ -86,12 +158,12 @@ class RecNode {
   loopEnd = 0;
   stopCalls = 0;
   startCalls = 0;
-  constructor(log: ParamEvent[]) {
-    this.gain = new RecParam(log, this.id, 'gain');
-    this.frequency = new RecParam(log, this.id, 'frequency');
-    this.detune = new RecParam(log, this.id, 'detune');
-    this.playbackRate = new RecParam(log, this.id, 'playbackRate');
-    this.pan = new RecParam(log, this.id, 'pan');
+  constructor(log: ParamEvent[], now: () => number) {
+    this.gain = new RecParam(log, this.id, 'gain', now);
+    this.frequency = new RecParam(log, this.id, 'frequency', now);
+    this.detune = new RecParam(log, this.id, 'detune', now);
+    this.playbackRate = new RecParam(log, this.id, 'playbackRate', now);
+    this.pan = new RecParam(log, this.id, 'pan', now);
   }
   connect() {}
   start() { this.startCalls += 1; }
@@ -105,16 +177,16 @@ class RecContext {
   readonly log: ParamEvent[] = [];
   readonly oscillators: RecNode[] = [];
   readonly bufferSources: RecNode[] = [];
-  createGain() { return new RecNode(this.log); }
-  createBiquadFilter() { return new RecNode(this.log); }
-  createStereoPanner() { return new RecNode(this.log); }
+  createGain() { return new RecNode(this.log, () => this.currentTime); }
+  createBiquadFilter() { return new RecNode(this.log, () => this.currentTime); }
+  createStereoPanner() { return new RecNode(this.log, () => this.currentTime); }
   createOscillator() {
-    const node = new RecNode(this.log);
+    const node = new RecNode(this.log, () => this.currentTime);
     this.oscillators.push(node);
     return node;
   }
   createBufferSource() {
-    const node = new RecNode(this.log);
+    const node = new RecNode(this.log, () => this.currentTime);
     this.bufferSources.push(node);
     return node;
   }
@@ -418,6 +490,165 @@ describe('pitch-bend S2 renderer surfaces', () => {
       0,
       'hammer noise buffer is never bent',
     );
+  });
+
+  it('regression (S2 correction 1): future-scheduled voice bends around its intended built bases, not param.value', () => {
+    // Context currentTime=0, note scheduled at t=2, non-A4 pitch. The
+    // renderers schedule their tuning at t=2; because the double is
+    // timeline-faithful, `frequency.value` still reads the untouched
+    // intrinsic (0) at build time — any base "discovered" from `.value`
+    // here would be absent/wrong, and the bend surface would not exist.
+    const ctx = new RecContext();
+    assert.equal(ctx.currentTime, 0);
+    const f0 = 440 * Math.pow(2, (60 - 69) / 12); // C4 ≈ 261.63
+    const handle = renderGrandPianoVoice({
+      channel: makeChannel({ instrumentType: 'grand_piano' }),
+      note: { ...makeNote(), pitch: 60 },
+      time: 2,
+      destination: {} as AudioNode,
+      audioContext: ctx as unknown as BaseAudioContext, voiceId: 'v-future-piano', bpm: 120,
+    }) as InstrumentVoiceHandle;
+
+    assert.equal(typeof handle.setPitchBend, 'function', 'bend surface exists despite future scheduling');
+    for (const osc of ctx.oscillators) {
+      assert.ok(
+        Math.abs(osc.frequency.value - f0) > 1,
+        'future tuning must not be visible in .value at currentTime=0',
+      );
+    }
+
+    handle.setPitchBend!(1, 2);
+    const [osc1, osc2, osc3] = ctx.oscillators;
+    approx(lastSet(ctx, osc1, 'frequency')!.value, f0 * UP2, 'fundamental bends around intended f0');
+    approx(lastSet(ctx, osc2, 'frequency')!.value, f0 * 2.002 * UP2, '2nd partial bends around f0*2.002');
+    approx(lastSet(ctx, osc3, 'frequency')!.value, f0 * 3.006 * UP2, '3rd partial bends around f0*3.006');
+    approx(
+      lastSet(ctx, osc2, 'frequency')!.value / lastSet(ctx, osc1, 'frequency')!.value,
+      2.002,
+      'partial ratio preserved under bend',
+    );
+    approx(
+      lastSet(ctx, osc3, 'frequency')!.value / lastSet(ctx, osc1, 'frequency')!.value,
+      3.006,
+      'partial ratio preserved under bend',
+    );
+
+    // Centre again: exact built tuning restored at the note time.
+    handle.setPitchBend!(0, 2);
+    approx(lastSet(ctx, osc1, 'frequency')!.value, f0, 'centre restores intended f0');
+  });
+
+  it('regression (S2 correction 2): 808 onset bend composes with the whole pitch-punch envelope', () => {
+    const ctx = new RecContext(); // currentTime = 0
+    const f0 = 440 * Math.pow(2, (60 - 69) / 12);
+    const handle = render808SubVoice({
+      channel: makeChannel({ instrumentType: 'sub_808' }),
+      note: { ...makeNote(), pitch: 60 },
+      time: 2,
+      destination: {} as AudioNode,
+      audioContext: ctx as unknown as BaseAudioContext, voiceId: 'v-808', bpm: 120,
+    }) as InstrumentVoiceHandle;
+    assert.equal(typeof handle.setPitchBend, 'function');
+    const [osc] = ctx.oscillators;
+    const freqEvents = () => ctx.log.filter(e => e.nodeId === osc.id && e.param === 'frequency');
+    const lastOf = (events: ParamEvent[]): ParamEvent => events[events.length - 1];
+
+    // Onset bend exactly as the engine applies initialPitchBend (at note time):
+    // the punch start AND the ramp endpoint must both be bent.
+    handle.setPitchBend!(1, 2);
+    const onsetSet = lastOf(freqEvents().filter(e => e.op === 'set' && e.time === 2));
+    approx(onsetSet.value, f0 * 1.8 * UP2, 'bent punch start');
+    const onsetRamp = lastOf(freqEvents().filter(e => e.op === 'exponential'));
+    approx(onsetRamp.value, f0 * UP2, 'bent punch ENDPOINT (bend survives the ramp)');
+    approx(onsetRamp.time, 2.035, 'endpoint time preserved');
+
+    // Mid-ramp bend: value at the bend instant is the exponential midpoint,
+    // scaled; the endpoint is still bent.
+    handle.setPitchBend!(-1, 2.0175);
+    const midSet = lastOf(freqEvents().filter(e => e.op === 'set' && e.time === 2.0175));
+    approx(midSet.value, f0 * 1.8 * Math.pow(1 / 1.8, 0.5) * DOWN2, 'mid-ramp bent value');
+    approx(lastOf(freqEvents().filter(e => e.op === 'exponential')).value, f0 * DOWN2, 'mid-ramp bend lands on bent endpoint');
+
+    // After the envelope completes, bend is a plain retune to the bent base.
+    handle.setPitchBend!(0.5, 3);
+    approx(
+      lastOf(freqEvents().filter(e => e.op === 'set' && e.time === 3)).value,
+      f0 * Math.pow(2, 1 / 12),
+      'post-envelope half bend',
+    );
+  });
+
+  it('all pitched legacy renderers expose the bend surface; LFOs and noise buffers remain excluded', () => {
+    const renderers: ReadonlyArray<readonly [string, InstrumentVoiceRenderer]> = [
+      ['acid_303', renderAcid303Voice],
+      ['reese_bass', renderReeseBassVoice],
+      ['sub_808', render808SubVoice],
+      ['supersaw_lead', renderSupersawVoice],
+      ['ambient_pad', renderAmbientPadVoice],
+      ['vox_choir', renderVoxChoirVoice],
+      ['chiptune_8bit', renderChiptuneVoice],
+      ['grand_piano', renderGrandPianoVoice],
+      ['rhodes_epiano', renderRhodesVoice],
+      ['hammond_organ', renderOrganVoice],
+      ['nylon_guitar', renderPluckedGuitarVoice],
+      ['strings_ensemble', renderStringsVoice],
+      ['pizzicato_strings', renderPizzicatoVoice],
+      ['cinematic_brass', renderBrassVoice],
+      ['marimba_bell', renderMarimbaVoice],
+    ];
+    // Built LFO rates in the legacy renderers (assigned via `.value`): vox
+    // vibrato 5.5, rhodes tremolo 4.8, organ rotary 6.2, strings vibrato 5.2.
+    const LFO_RATES = [5.5, 4.8, 6.2, 5.2];
+
+    for (const [name, render] of renderers) {
+      const ctx = new RecContext(); // currentTime = 0; note scheduled at t=2
+      const handle = render({
+        channel: makeChannel({ instrumentType: name as Channel['instrumentType'] }),
+        note: { ...makeNote(), pitch: 57 },
+        time: 2,
+        destination: {} as AudioNode,
+        audioContext: ctx as unknown as BaseAudioContext, voiceId: `v-${name}`, bpm: 120,
+      }) as InstrumentVoiceHandle;
+      assert.equal(typeof handle.setPitchBend, 'function', `${name} exposes setPitchBend`);
+
+      // Each pitched osc's intended base = its first built frequency set
+      // (at note time 2). LFO oscs are identified by their built rate value.
+      const builtBase = new Map<number, number>();
+      for (const osc of ctx.oscillators) {
+        const first = ctx.log.find(e => e.nodeId === osc.id && e.param === 'frequency' && e.op === 'set');
+        if (first) builtBase.set(osc.id, first.value);
+      }
+      const lfoOscIds = new Set(
+        ctx.oscillators
+          .filter(osc => LFO_RATES.some(rate => Math.abs(osc.frequency.value - rate) < 1e-9))
+          .map(osc => osc.id),
+      );
+
+      const logLengthBeforeBend = ctx.log.length;
+      handle.setPitchBend!(1, 2);
+      const bendEvents = ctx.log.slice(logLengthBeforeBend);
+
+      for (const osc of ctx.oscillators) {
+        const oscBendSets = bendEvents.filter(
+          e => e.nodeId === osc.id && e.param === 'frequency' && e.op === 'set',
+        );
+        if (lfoOscIds.has(osc.id)) {
+          assert.equal(oscBendSets.length, 0, `${name}: modulation LFO must not be bent`);
+        } else {
+          assert.equal(oscBendSets.length, 1, `${name}: pitched osc bent exactly once`);
+          approx(
+            oscBendSets[0].value,
+            builtBase.get(osc.id)! * UP2,
+            `${name}: osc bends around its intended built base`,
+          );
+          assert.equal(oscBendSets[0].time, 2, `${name}: bend scheduled at bend time`);
+        }
+      }
+      for (const source of ctx.bufferSources) {
+        const freqEvents = bendEvents.filter(e => e.nodeId === source.id && e.param === 'frequency');
+        assert.equal(freqEvents.length, 0, `${name}: noise/buffer source must not be bent`);
+      }
+    }
   });
 });
 
