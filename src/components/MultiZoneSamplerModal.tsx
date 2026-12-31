@@ -241,7 +241,7 @@ export const MultiZoneSamplerModal: React.FC<MultiZoneSamplerModalProps> = ({
   const handleAuditionZone = (zone: KeyZone) => {
     const targetChannel = channels.find(c => c.id === selectedChannelId) || channels[0];
     if (targetChannel) {
-      audioEngine.playNote(targetChannel, { id: `zone-aud-${Date.now()}`, pitch: zone.rootNote, start: 0, duration: 2, velocity: 0.9 });
+      audioEngine.playNote(targetChannel, { id: `zone-aud-${Date.now()}`, pitch: zone.rootNote, start: 0, duration: 2, velocity: 0.9 }, undefined, undefined, undefined, 'preview');
     }
     if (statusTimerRef.current) clearTimeout(statusTimerRef.current);
     setStatusMessage(`Auditioning ${zone.name} (Root ${midiToNoteName(zone.rootNote)})`);

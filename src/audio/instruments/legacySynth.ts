@@ -38,7 +38,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc.start(time);
     osc.stop(time + duration + 0.15);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderReeseBassVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -80,7 +80,7 @@ const osc = ctx.createOscillator();
     filter.connect(ampGain);
     ampGain.connect(destination);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const render808SubVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -110,7 +110,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc.start(time);
     osc.stop(time + duration + 0.55);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderSupersawVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -152,7 +152,7 @@ const osc = ctx.createOscillator();
     filter.connect(ampGain);
     ampGain.connect(destination);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderAmbientPadVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -195,7 +195,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc1.start(time); osc2.start(time);
     osc1.stop(time + duration + 0.75); osc2.stop(time + duration + 0.75);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderVoxChoirVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -244,8 +244,9 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
 
     osc.start(time);
     osc.stop(time + duration + 0.35); vib.stop(time + duration + 0.35);
-  
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+
+  // The vibrato LFO is excluded: bend retunes the voice oscillator only.
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0, exclude: [vib] });
 };
 export const renderChiptuneVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -273,5 +274,5 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc.start(time);
     osc.stop(time + duration + 0.02);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };

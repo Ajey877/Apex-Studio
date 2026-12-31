@@ -367,7 +367,7 @@ export const MidiControllerModal: React.FC<MidiControllerModalProps> = ({
       start: 0,
       duration: 1,
       velocity: 0.9
-    });
+    }, undefined, undefined, undefined, 'preview');
   };
 
   if (!isOpen) return null;

@@ -18,6 +18,7 @@
  */
 import type { InstrumentVoiceRenderer } from '../instrumentRegistry';
 import { GATE_CHARACTER, resolveGateSeconds } from '../noteGate';
+import { pitchBendToFrequencyFactor } from './legacyVoiceUtils';
 import {
   WAVETABLE_MAX_UNISON_VOICES,
   getCachedWavetableShape,
@@ -171,6 +172,18 @@ export const renderWavetableVoice: InstrumentVoiceRenderer = ({
       oscillators.forEach((osc) => {
         try {
           osc.stop(stopAt);
+        } catch (_) {}
+      });
+    },
+    // Pitch-bend S2: every unison oscillator shares the voice's base
+    // frequency, so one factor retunes the whole stack; per-oscillator
+    // `detune` (unison spread) is untouched.
+    setPitchBend: (value: number, bendTime?: number) => {
+      const at = bendTime ?? ctx.currentTime;
+      const factor = pitchBendToFrequencyFactor(value);
+      oscillators.forEach((osc) => {
+        try {
+          osc.frequency.setValueAtTime(baseFreq * factor, at);
         } catch (_) {}
       });
     },

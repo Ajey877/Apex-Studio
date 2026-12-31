@@ -119,7 +119,8 @@ import {
   type StreamedPcmSourceCounts,
   type StreamedSchedulingStats,
 } from './streamedOfflineExport';
-import { createInstrumentRegistry, InstrumentRegistry, InstrumentVoiceHandle } from './instrumentRegistry';
+import { createInstrumentRegistry, InstrumentRegistry, InstrumentVoiceHandle, VoiceOrigin } from './instrumentRegistry';
+import { clampPitchBendValue } from './instruments/legacyVoiceUtils';
 import { MixerRoutingAdapter } from './mixerRoutingAdapter';
 import { buildDryStemMixerTracks, buildWetStemMixerTracks, getDirectAuxSendSourceIds, getUpstreamMixerTrackIds } from './auxStemRouting';
 import { renderIndependentPluckVoice } from './instruments/independentPluck';
@@ -1112,7 +1113,15 @@ class AudioEngine {
     gateSteps: grossBeatAlternatingSteps(),
   };
 
-  private activeVoices: Map<string, { stop: (time?: number) => void }> = new Map();
+  private activeVoices: Map<string, InstrumentVoiceHandle> = new Map();
+  /**
+   * Explicit origin per active voice (pitch-bend S2), keyed by the same
+   * `voiceId` as `activeVoices`. This is the ONLY classification the bend
+   * dispatch consults: a pattern bend lane reaches voices tagged `'pattern'`
+   * and nothing else, regardless of `midiChannel`. Entries are removed
+   * everywhere `activeVoices` entries are removed.
+   */
+  private activeVoiceOrigins: Map<string, VoiceOrigin> = new Map();
   /** Per-voice post-envelope channel volume trim so live `Channel.volume` and `channel_vol` automation modulate sustaining voices without double-scaling. */
   private activeVoiceChannelVolumes: Map<string, { channelId: string; baseVolume: number; gainNode: GainNode }> = new Map();
   /** Renderer handles currently participating in drum-pad choke groups. */
@@ -3466,6 +3475,20 @@ class AudioEngine {
     startTime?: number,
     bpm?: number,
     midiChannel?: number,
+    /**
+     * Explicit voice origin (pitch-bend S2). Threaded, never inferred from
+     * `midiChannel`: transport dispatch passes `'pattern'`, the live MIDI
+     * bridge passes `'live-input'`, UI one-shots pass `'preview'`. Omit only
+     * from legacy callers — the voice is then bend-immune.
+     */
+    origin?: VoiceOrigin,
+    /**
+     * Normalized bend (−1..1) already in effect at this note's onset
+     * (pattern lane value). Applied once via the voice handle at `time`.
+     * Only the pattern controller (S3) supplies this; live/preview callers
+     * leave it undefined (centred).
+     */
+    initialPitchBend?: number,
   ) {
     if (this.shouldBlockLiveMutation()) return;
     if (!this.ctx) this.init();
@@ -3475,11 +3498,14 @@ class AudioEngine {
 
     // Check if arpeggiator is enabled on this channel
     if (channel.arp && channel.arp.enabled) {
+      // Arp voices are tagged 'arp' inside playSingleVoice calls below and do
+      // not inherit the trigger note's origin or initial bend: the
+      // arpeggiator owns its spawned voices.
       this.playArpSequence(channel, note, time, resolvedBpm);
       return;
     }
 
-    this.playSingleVoice(channel, note, time, midiChannel, resolvedBpm);
+    this.playSingleVoice(channel, note, time, midiChannel, resolvedBpm, origin, initialPitchBend);
   }
 
   /**
@@ -3502,6 +3528,10 @@ class AudioEngine {
     time: number,
     midiChannel?: number,
     bpmOverride?: number,
+    /** Explicit voice origin (pitch-bend S2); see `playNote`. */
+    origin?: VoiceOrigin,
+    /** Normalized onset bend applied once via the voice handle (S2). */
+    initialPitchBend?: number,
   ) {
     if (this.shouldBlockLiveMutation() || !this.ctx) return;
     if (channel.mute) return;
@@ -3566,9 +3596,23 @@ class AudioEngine {
         const handle = this.instrumentRegistry.get(channel.instrumentType)({
           channel, note, time, destination, audioContext: this.ctx, voiceId,
           bpm: this.getRenderBpm(), channelPanApplied: true, midiChannel,
-          onEnded: () => this.activeVoices.delete(voiceId),
+          voiceOrigin: origin,
+          initialPitchBend,
+          onEnded: () => {
+            this.activeVoices.delete(voiceId);
+            this.activeVoiceOrigins.delete(voiceId);
+          },
         });
-        if (handle) this.activeVoices.set(voiceId, handle);
+        if (handle) {
+          // Pitch-bend S2: register the explicit origin, then apply any
+          // onset bend once through the handle (no-op for handles without a
+          // bend surface, e.g. the native VST3 scope until S7).
+          if (origin) this.activeVoiceOrigins.set(voiceId, origin);
+          if (initialPitchBend !== undefined) {
+            try { handle.setPitchBend?.(initialPitchBend, time); } catch (_) {}
+          }
+          this.activeVoices.set(voiceId, handle);
+        }
       } catch (error) {
         reportVst3(channel.id, error instanceof Error ? error.message : String(error));
         if (this.nativeOffline) throw error; // export must not succeed with missing native audio
@@ -3578,6 +3622,9 @@ class AudioEngine {
 
 
     let voiceHandle: InstrumentVoiceHandle | void;
+    // Pitch-bend S2: origin actually registered for this voice. Starts as the
+    // caller's origin; the sampler fallback below re-tags it 'fallback'.
+    let registeredVoiceOrigin: VoiceOrigin | undefined = origin;
     let notePanner: StereoPannerNode | null = null;
     let voiceTrimGain: GainNode | null = null;
     const cleanupNotePanner = () => {
@@ -3599,6 +3646,7 @@ class AudioEngine {
       cleanupNotePanner();
       if (voiceHandle && this.activeVoices.get(voiceId) === voiceHandle) {
         this.activeVoices.delete(voiceId);
+        this.activeVoiceOrigins.delete(voiceId);
       }
       this.removeDrumPadChokeVoice(voiceId, voiceHandle);
     };
@@ -3682,6 +3730,8 @@ class AudioEngine {
         voiceId,
         bpm: this.getRenderBpm(),
         channelPanApplied,
+        voiceOrigin: origin,
+        initialPitchBend,
         onEnded,
         getSampleBuffer: (id) => this.sampleBuffers.get(id),
       });
@@ -3712,8 +3762,17 @@ class AudioEngine {
           voiceId,
           bpm: this.getRenderBpm(),
           channelPanApplied,
+          // Pitch-bend S2: the substitute voice is tagged 'fallback', never
+          // the origin of the note it stands in for, so a pattern lane's
+          // mid-note dispatch never reaches it. The engine still applies any
+          // supplied onset bend below — the substitute stands in for the
+          // pattern voice, so it plays the intended onset tuning.
+          // Registration below uses the same tag.
+          voiceOrigin: 'fallback',
+          initialPitchBend,
           onEnded,
         });
+        registeredVoiceOrigin = 'fallback';
       } catch (error) {
         cleanupNotePanner();
         console.error('[AudioEngine] Sampler fallback renderer failed', {
@@ -3775,6 +3834,13 @@ class AudioEngine {
       });
     }
 
+    // Pitch-bend S2: register the explicit origin and apply any onset bend
+    // exactly once through the handle. Voices without a bend surface simply
+    // ignore the bend (feature-checked here, never assumed).
+    if (registeredVoiceOrigin) this.activeVoiceOrigins.set(voiceId, registeredVoiceOrigin);
+    if (initialPitchBend !== undefined) {
+      try { voiceHandle.setPitchBend?.(initialPitchBend, time); } catch (_) {}
+    }
     this.activeVoices.set(voiceId, voiceHandle);
     if (canChokeDrumPad && chokeGroup > 0) {
       const voices = this.activeDrumPadVoices.get(chokeGroup) || new Map<string, InstrumentVoiceHandle>();
@@ -3794,6 +3860,7 @@ class AudioEngine {
       this.cleanupVoiceChannelVolume(voiceId);
       if (this.activeVoices.get(voiceId) === handle) {
         this.activeVoices.delete(voiceId);
+        this.activeVoiceOrigins.delete(voiceId);
       }
     }
     this.activeDrumPadVoices.delete(group);
@@ -3891,7 +3958,7 @@ class AudioEngine {
             ...rootNote,
             pitch: p,
             duration: arpNoteDurationSteps
-          }, t, undefined, bpm);
+          }, t, undefined, bpm, 'arp');
         }
       });
       return;
@@ -3905,7 +3972,7 @@ class AudioEngine {
         ...rootNote,
         pitch,
         duration: arpNoteDurationSteps
-      }, t, undefined, bpm);
+      }, t, undefined, bpm, 'arp');
     }
   }
 
@@ -4742,8 +4809,44 @@ class AudioEngine {
       voice?.stop();
       this.cleanupVoiceChannelVolume(voiceId);
       this.activeVoices.delete(voiceId);
+      this.activeVoiceOrigins.delete(voiceId);
       this.removeDrumPadChokeVoice(voiceId, voice);
     }
+  }
+
+  /**
+   * Pitch-bend S2 voice surface: retune every sounding PATTERN voice on a
+   * channel without restarting any of them.
+   *
+   * Only voices explicitly tagged with origin `'pattern'` are bent — live,
+   * preview, arp and fallback voices on the same channel are never touched,
+   * and classification comes from `activeVoiceOrigins`, never from
+   * `midiChannel` (pattern and preview voices both have it undefined).
+   * Voices whose renderer exposes no `setPitchBend` (synthesized noise, the
+   * native VST3 scope until S7) are skipped silently. `value` is clamped to
+   * −1..1; `time` defaults to the context's current time.
+   *
+   * Returns the number of voices actually bent. This method does not gate on
+   * offline rendering: the Pattern/Song controller (S3) schedules bends at
+   * explicit audio times in both live and offline renders through it.
+   */
+  public applyVoicePitchBend(channelId: string, value: number, time?: number): number {
+    const bend = clampPitchBendValue(value);
+    const at = time ?? this.ctx?.currentTime ?? 0;
+    const prefix = `${channelId}-`;
+    let applied = 0;
+    for (const [voiceId, voice] of this.activeVoices.entries()) {
+      if (!voiceId.startsWith(prefix)) continue;
+      if (this.activeVoiceOrigins.get(voiceId) !== 'pattern') continue;
+      if (typeof voice.setPitchBend !== 'function') continue;
+      try {
+        voice.setPitchBend(bend, at);
+        applied += 1;
+      } catch (_) {
+        // One misbehaving voice must not stop the bend reaching the others.
+      }
+    }
+    return applied;
   }
 
   public stopChannelNote(channelId: string, pitch: number, midiChannel?: number): number {
@@ -4776,6 +4879,7 @@ class AudioEngine {
         } catch (_) {}
         this.cleanupVoiceChannelVolume(voiceId);
         this.activeVoices.delete(voiceId);
+        this.activeVoiceOrigins.delete(voiceId);
         this.removeDrumPadChokeVoice(voiceId, voice);
       }
     }
@@ -8874,6 +8978,7 @@ class AudioEngine {
       this.cleanupVoiceChannelVolume(voiceId);
     }
     this.activeVoices.clear();
+    this.activeVoiceOrigins.clear();
     this.activeVoiceChannelVolumes?.clear();
     this.activeDrumPadVoices.clear();
     // Phase 1J: clicks the transport scheduled inside its look-ahead window
@@ -9472,7 +9577,7 @@ class AudioEngine {
               start: this.currentStep,
               duration: 1,
               velocity: 0.9
-            }, now, safeBpm);
+            }, now, safeBpm, undefined, 'pattern');
           }
 
           // 2. Piano roll notes starting on this step
@@ -9480,7 +9585,7 @@ class AudioEngine {
             channel.notes.forEach(note => {
               const offsetSteps = noteOnsetOffsetSteps(note.start, this.currentStep);
               if (offsetSteps !== null) {
-                this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm);
+                this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm, undefined, 'pattern');
               }
             });
           }
@@ -9581,7 +9686,7 @@ class AudioEngine {
                 const loopLength = resolvePlaylistClipLoopLengthSteps(this.activePatterns, clip, channel, this.meter);
                 if (isFullPatternPlaylistClip(clip)) {
                   for (const event of fullPatternEventsInWindow(channel, content, clip, loopLength, stepsBar, currentGlobalStep, currentGlobalStep + 1)) {
-                    this.playNote(channel, event.note, now + (event.step - currentGlobalStep) * secondsPerStep, safeBpm);
+                    this.playNote(channel, event.note, now + (event.step - currentGlobalStep) * secondsPerStep, safeBpm, undefined, 'pattern');
                   }
                   continue;
                 }
@@ -9596,12 +9701,12 @@ class AudioEngine {
                     start: relStep,
                     duration: 1,
                     velocity: 0.9
-                  }, now, safeBpm);
+                  }, now, safeBpm, undefined, 'pattern');
                 }
                 content.notes.forEach(note => {
                   const offsetSteps = noteOnsetOffsetSteps(note.start, relStep);
                   if (offsetSteps !== null) {
-                    this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm);
+                    this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm, undefined, 'pattern');
                   }
                 });
               }

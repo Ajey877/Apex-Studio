@@ -135,7 +135,7 @@ describe('Arpeggiator theme markup (UI-03K)', () => {
     assert.equal(steps.length, 16, 'the visualizer renders all 16 euclidean steps');
     assert.equal(steps.filter((step) => step !== '').length, 5, 'E(5, 16) renders 5 numbered hits');
     assert.match(source, /audioEngine\.generateEuclideanPattern\(/);
-    assert.match(source, /audioEngine\.playNote\(tempChannel, dummyNote, undefined, bpm\)/);
+    assert.match(source, /audioEngine\.playNote\(tempChannel, dummyNote, undefined, bpm, undefined, 'preview'\)/);
     assert.match(source, /onUpdateChannel\(\{\s*\.\.\.channel,\s*arp: arpState\s*\}\)/);
     assert.match(source, /enabled: !prev\.enabled/);
     const ranges = [...markup.matchAll(/type="range"[^>]*"/g)].map((m) => m[0]);

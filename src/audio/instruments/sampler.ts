@@ -5,6 +5,7 @@ import {
   getSamplePlaybackRate,
   isImplicitDefaultSingleZone,
 } from '../sampleZones';
+import { pitchBendToFrequencyFactor } from './legacyVoiceUtils';
 
 export const renderSamplerVoice: InstrumentVoiceRenderer = ({
   channel,
@@ -51,7 +52,10 @@ export const renderSamplerVoice: InstrumentVoiceRenderer = ({
 
   const source = audioContext.createBufferSource();
   source.buffer = buffer;
-  source.playbackRate.setValueAtTime(reverse ? -playbackRate : playbackRate, time);
+  // Signed base rate (pitch-bend S2): reversed zones bend around the negative
+  // rate so playback direction is preserved at any bend value.
+  const signedBasePlaybackRate = reverse ? -playbackRate : playbackRate;
+  source.playbackRate.setValueAtTime(signedBasePlaybackRate, time);
 
   const gain = audioContext.createGain();
   const velocity = Math.max(0, Math.min(1, note.velocity ?? 0.8));
@@ -101,6 +105,18 @@ export const renderSamplerVoice: InstrumentVoiceRenderer = ({
       gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value), t);
       gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
       try { source.stop(t + 0.06); } catch (_) {}
+    },
+    // Pitch-bend S2: sample voices pitch-shift via playback rate, exactly as
+    // a hardware sampler responds to bend. The signed base keeps reversed
+    // zones reversed; loop points/offsets are untouched.
+    setPitchBend: (value: number, bendTime?: number) => {
+      const at = bendTime ?? audioContext.currentTime;
+      try {
+        source.playbackRate.setValueAtTime(
+          signedBasePlaybackRate * pitchBendToFrequencyFactor(value),
+          at,
+        );
+      } catch (_) {}
     },
   };
 };

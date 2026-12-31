@@ -70,7 +70,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     const stopTime = time + duration + 0.5;
     osc1.stop(stopTime); osc2.stop(stopTime); osc3.stop(stopTime); hammer.stop(time + 0.02);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderRhodesVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -123,8 +123,9 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     tine.start(time); bell.start(time); lfo.start(time);
     const stopTime = time + duration + 0.35;
     tine.stop(stopTime); bell.stop(time + 0.2); lfo.stop(stopTime);
-  
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+
+  // The tremolo LFO is excluded: bend retunes tine + bell only.
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0, exclude: [lfo] });
 };
 export const renderOrganVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -170,8 +171,9 @@ const osc = ctx.createOscillator();
     organGain.connect(destination);
     rotaryLfo.start(time);
     rotaryLfo.stop(time + duration + 0.1);
-  
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+
+  // The rotary LFO is excluded: bend retunes the drawbar oscillators only.
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0, exclude: [rotaryLfo] });
 };
 export const renderPluckedGuitarVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -212,7 +214,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc1.start(time); osc2.start(time);
     osc1.stop(time + duration + 0.3); osc2.stop(time + duration + 0.3);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderStringsVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -264,8 +266,9 @@ const osc = ctx.createOscillator();
 
     filter.connect(strGain);
     strGain.connect(destination);
-  
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+
+  // The vibrato LFO is excluded: bend retunes the string oscillators only.
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0, exclude: [vib] });
 };
 export const renderPizzicatoVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -295,7 +298,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc.start(time);
     osc.stop(time + 0.4);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderBrassVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -340,7 +343,7 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc1.start(time); osc2.start(time);
     osc1.stop(time + duration + 0.25); osc2.stop(time + duration + 0.25);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };
 export const renderMarimbaVoice: InstrumentVoiceRenderer = ({ channel, note, time, destination, audioContext, bpm, onEnded }) => {
   const ctx = audioContext;
@@ -375,5 +378,5 @@ const f0 = midiToFrequency(note.pitch + channel.pitch);
     osc.start(time); ping.start(time);
     osc.stop(time + 0.5); ping.stop(time + 0.05);
   
-  return createLegacyVoiceHandle(lifecycleSources, onEnded);
+  return createLegacyVoiceHandle(lifecycleSources, onEnded, { baseFrequency: f0 });
 };

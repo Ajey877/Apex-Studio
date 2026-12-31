@@ -220,7 +220,7 @@ export const SampleManagerModal: React.FC<SampleManagerModalProps> = ({
         reverse: reverseSample
       }
     };
-    audioEngine.playNote(tempChannel, dummyNote);
+    audioEngine.playNote(tempChannel, dummyNote, undefined, undefined, undefined, 'preview');
   };
 
   const handleAssign = () => {

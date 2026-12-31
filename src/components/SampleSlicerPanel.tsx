@@ -34,7 +34,7 @@ export const SampleSlicerPanel: React.FC<SampleSlicerPanelProps> = ({ channel, s
     }];
     audioEngine.playNote({ ...channel, instrumentType: 'drumpad', drumPads: pads }, {
       id: `slice-preview-${Date.now()}`, pitch: 36, start: 0, duration: 1, velocity: 1
-    });
+    }, undefined, undefined, undefined, 'preview');
   };
 
   const mapToPads = () => {

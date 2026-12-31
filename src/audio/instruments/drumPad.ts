@@ -1,5 +1,6 @@
 import type { InstrumentVoiceRenderer } from '../instrumentRegistry';
 import { renderLegacyDrumVoice } from './legacyDrum';
+import { pitchBendToFrequencyFactor } from './legacyVoiceUtils';
 
 export const renderDrumPadVoice: InstrumentVoiceRenderer = ({
   channel,
@@ -32,10 +33,10 @@ export const renderDrumPadVoice: InstrumentVoiceRenderer = ({
     2,
     Math.max(-24, Math.min(24, pad.tuneSemitones || 0)) / 12,
   );
-  source.playbackRate.setValueAtTime(
-    pad.reverse ? -playbackRate : playbackRate,
-    time,
-  );
+  // Signed base rate (pitch-bend S2): reversed pads bend around the negative
+  // rate so playback direction is preserved at any bend value.
+  const signedBasePlaybackRate = pad.reverse ? -playbackRate : playbackRate;
+  source.playbackRate.setValueAtTime(signedBasePlaybackRate, time);
 
   const gain = audioContext.createGain();
   const velocity = Math.max(0, Math.min(1, note.velocity ?? 0.8));
@@ -87,6 +88,19 @@ export const renderDrumPadVoice: InstrumentVoiceRenderer = ({
       gain.gain.setValueAtTime(Math.max(0.0001, offlineBuiltGain ?? gain.gain.value), t);
       gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.02);
       try { source.stop(t + 0.025); } catch (_) {}
+    },
+    // Pitch-bend S2: sampled pads pitch-shift via playback rate around the
+    // signed base (pad tune + reverse preserved). The synthesized legacy-drum
+    // fallback above intentionally has no bend surface — its voices are
+    // percussive envelopes/noise, not tuned pitch.
+    setPitchBend: (value: number, bendTime?: number) => {
+      const at = bendTime ?? audioContext.currentTime;
+      try {
+        source.playbackRate.setValueAtTime(
+          signedBasePlaybackRate * pitchBendToFrequencyFactor(value),
+          at,
+        );
+      } catch (_) {}
     },
   };
 };

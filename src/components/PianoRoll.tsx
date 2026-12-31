@@ -415,7 +415,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           start: 0,
           duration: 1.5,
           velocity: AUDITION_VELOCITY,
-        });
+        }, undefined, undefined, undefined, 'preview');
       }
     },
     [virtualMidiInput, channel],
@@ -520,7 +520,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
           velocity: Math.max(0.6, 0.88 - (idx * 0.03))
         };
         newNotes.push(newNote);
-        audioEngine.playNote(channel, newNote);
+        audioEngine.playNote(channel, newNote, undefined, undefined, undefined, 'preview');
       }
     });
 
@@ -631,7 +631,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
         const movedAnchor = movedNotes.find(n => n.id === active.anchorNoteId);
         if (movedAnchor && movedAnchor.pitch !== lastAuditionedPitchRef.current) {
           lastAuditionedPitchRef.current = movedAnchor.pitch;
-          audioEngine.playNote(channel, movedAnchor);
+          audioEngine.playNote(channel, movedAnchor, undefined, undefined, undefined, 'preview');
         }
 
         const updated: NoteInteraction = {
@@ -1879,7 +1879,7 @@ export const PianoRoll: React.FC<PianoRollProps> = ({
                             } else {
                               setSelectedNoteIds(new Set([n.id]));
                             }
-                            audioEngine.playNote(channel, n);
+                            audioEngine.playNote(channel, n, undefined, undefined, undefined, 'preview');
                           }
                         }}
                         style={{
