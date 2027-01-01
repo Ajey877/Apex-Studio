@@ -31,6 +31,7 @@ import { createDefaultProjectState } from '../state/projectState';
 import {
   pitchBendClipPatternStep,
   pitchBendEventsInStepWindow,
+  pitchBendLaneChangesInWindow,
   resolvePitchBendController,
   type PitchBendControllerCandidate,
 } from '../state/patternContent';
@@ -102,6 +103,39 @@ describe('pitch-bend S3 pure controller resolution', () => {
     assert.deepEqual(pitchBendEventsInStepWindow(events, 2).map(e => e.value), [0.4]);
     assert.deepEqual(pitchBendEventsInStepWindow(undefined, 0), []);
     assert.deepEqual(pitchBendEventsInStepWindow(events, Number.NaN), []);
+  });
+
+  it('pitchBendLaneChangesInWindow recurses the lane and loop wraps over absolute song steps', () => {
+    const lane = [{ step: 0, value: 0.25 }, { step: 4, value: -0.5 }];
+    // loop 16, offset 0.5: the wrap (pattern step 0) lands at global 15.5,
+    // the step-4 event repeats at 19.5.
+    assert.deepEqual(pitchBendLaneChangesInWindow(lane, 16, 0, 0.5, 15, 16), [
+      { globalStep: 15.5, value: 0.25 },
+    ]);
+    assert.deepEqual(pitchBendLaneChangesInWindow(lane, 16, 0, 0.5, 19, 20), [
+      { globalStep: 19.5, value: -0.5 },
+    ]);
+    assert.deepEqual(pitchBendLaneChangesInWindow(lane, 16, 0, 0.5, 3, 4), [
+      { globalStep: 3.5, value: -0.5 },
+    ]);
+    assert.deepEqual(pitchBendLaneChangesInWindow(lane, 16, 0, 0.5, 16, 17), []);
+    // invalid loop -> no enumerated changes (boundary folding still applies)
+    assert.deepEqual(pitchBendLaneChangesInWindow(lane, 0, 0, 0.5, 15, 16), []);
+    // invalid event values filtered; out-of-loop steps never fire
+    const dirty = [
+      { step: 2, value: Number.NaN },
+      { step: 2.5, value: 0.75 },
+      { step: 20, value: 0.9 },
+    ];
+    assert.deepEqual(pitchBendLaneChangesInWindow(dirty, 16, 0, 0, 2, 3), [
+      { globalStep: 2.5, value: 0.75 },
+    ]);
+    // a step-0 event coincides with the wrap inside the window — one change
+    assert.deepEqual(pitchBendLaneChangesInWindow([{ step: 0, value: 0.5 }], 16, 0, 0.5, 15, 16), [
+      { globalStep: 15.5, value: 0.5 },
+    ]);
+    // boundary positions belong to the caller's segment evaluation, never duplicated here
+    assert.deepEqual(pitchBendLaneChangesInWindow([{ step: 0, value: 0.5 }], 16, 0, 0, 16, 17), []);
   });
 });
 
@@ -552,6 +586,113 @@ describe('pitch-bend S3 Song Mode scheduling', () => {
     drive(2, 8);
     assert.deepEqual(bendSummary(), [`ch-1:0.4@${24 * STEP_SECONDS}`]);
   });
+
+  it('a full-pattern clip starting fractionally mid-step controls only from its actual start (7/8)', () => {
+    const prevMeter = engine.meter;
+    engine.meter = [7, 8]; // 14 steps per bar: a 0.25-bar start is step 3.5
+    try {
+      const laneA: PitchBendLaneEvent[] = [{ step: 0, value: 0.8 }];
+      const laneB: PitchBendLaneEvent[] = [{ step: 0, value: -0.8 }];
+      const channel = makeChannel({
+        pitchBendEvents: laneA,
+        notes: [
+          { id: 'sustained', pitch: 60, start: 0, duration: 8, velocity: 0.9 },
+          note('b', 62, 3),
+        ],
+      });
+      const patterns: Pattern[] = [
+        { id: 'pat-1', name: 'A', color: '#f00', lengthSteps: 16 },
+        storedPattern('pat-2', [note('f', 72)], laneB),
+      ];
+      const clips: PlaylistClip[] = [
+        patternClip({ id: 'clip-a', startBar: 0, lengthBars: 2, patternId: 'pat-1' }),
+        patternClip({
+          id: 'clip-full', startBar: 0.25, lengthBars: 1, patternId: 'pat-2',
+          patternScope: 'all', channelId: undefined,
+        }),
+      ];
+      startTake({ channels: [channel], clips, mode: 'song', patterns });
+
+      driveAt(1, 0, 0);
+      driveAt(1, 1, STEP_SECONDS);
+      driveAt(1, 2, 2 * STEP_SECONDS);
+      driveAt(1, 3, 3 * STEP_SECONDS);
+      assert.deepEqual(bendSummary(), [
+        'ch-1:0.8@0',
+        `ch-1:-0.8@${3.5 * STEP_SECONDS}`,
+      ], 'the previous controller holds until the fractional start; the new controller lands at step 3.5, not at the step boundary');
+      assert.deepEqual(
+        playCalls.map(c => [c.pitch, c.initialBend]),
+        [[60, 0.8], [62, 0.8], [72, -0.8]],
+        'the sustained voice keeps the old value until 3.5; the full-pattern note at its actual start takes the new one',
+      );
+    } finally {
+      engine.meter = prevMeter;
+    }
+  });
+
+  it('a controller ending fractionally inside a step falls back at its actual end', () => {
+    const laneA: PitchBendLaneEvent[] = [{ step: 0, value: 0.8 }];
+    const laneB: PitchBendLaneEvent[] = [{ step: 0, value: -0.8 }, { step: 13, value: 0.4 }];
+    const channel = makeChannel({ pitchBendEvents: laneA, notes: [note('late', 64, 12.75)] });
+    const patterns: Pattern[] = [
+      { id: 'pat-1', name: 'A', color: '#f00', lengthSteps: 16 },
+      storedPattern('pat-2', [note('b', 72, 12)], laneB),
+    ];
+    const clips: PlaylistClip[] = [
+      patternClip({ id: 'clip-a', startBar: 0, lengthBars: 2, patternId: 'pat-1' }),
+      // 0.78125 bars == 12.5 steps in 4/4: B ends mid-step, not at a boundary.
+      patternClip({ id: 'clip-b', startBar: 0, lengthBars: 0.78125, patternId: 'pat-2' }),
+    ];
+    startTake({ channels: [channel], clips, mode: 'song', patterns });
+
+    drive(1, 0);
+    drive(1, 12);
+    drive(1, 13);
+    assert.deepEqual(bendSummary(), [
+      'ch-1:-0.8@0',
+      `ch-1:0.8@${12.5 * STEP_SECONDS}`,
+    ], 'fallback to the next eligible controller happens at the actual fractional end; B\u2019s step-13 lane event never fires');
+    assert.deepEqual(
+      playCalls.filter(c => c.pitch === 72).map(c => [c.pitch, c.initialBend]),
+      [[72, -0.8]],
+      'B still triggers before its end at its own value, and never after',
+    );
+    assert.deepEqual(
+      playCalls.filter(c => c.pitch === 64).map(c => [c.pitch, c.initialBend]),
+      [[64, 0.8]],
+      'a fractional onset after the end starts at the fallback controller value',
+    );
+  });
+
+  it('a fractional source-loop offset wraps the lane mid-step at the exact wrap time', () => {
+    const lane: PitchBendLaneEvent[] = [{ step: 0, value: 0.25 }, { step: 4, value: -0.5 }];
+    const patterns: Pattern[] = [
+      { id: 'pat-1', name: 'A', color: '#f00', lengthSteps: 16 },
+      storedPattern('pat-2', [note('w', 60, 0.5)], lane),
+    ];
+    const channel = makeChannel({ notes: [] });
+    const clips: PlaylistClip[] = [
+      patternClip({ id: 'clip-w', startBar: 0, lengthBars: 2, patternId: 'pat-2', offsetSteps: 0.5 }),
+    ];
+    startTake({ channels: [channel], clips, mode: 'song', patterns });
+
+    drive(1, 0);
+    drive(1, 3);
+    drive(1, 15);
+    drive(1, 19);
+    assert.deepEqual(bendSummary(), [
+      'ch-1:0.25@0',
+      `ch-1:-0.5@${3.5 * STEP_SECONDS}`,
+      `ch-1:0.25@${15.5 * STEP_SECONDS}`,
+      `ch-1:-0.5@${19.5 * STEP_SECONDS}`,
+    ], 'lane events and the loop wrap land half a step after their pattern positions, exactly once each');
+    assert.deepEqual(
+      playCalls.map(c => [c.pitch, c.initialBend]),
+      [[60, 0.25]],
+      'the offset note sounds once, at the held value for its pattern position',
+    );
+  });
 });
 
 describe('pitch-bend S3 offline render shares the live controller evaluation', () => {
@@ -589,6 +730,104 @@ describe('pitch-bend S3 offline render shares the live controller evaluation', (
       bendCalls.map(b => b.value),
       [0.8, -0.8],
       'offline sounding voices are retuned by the same controller sequence',
+    );
+  });
+
+  it('offline render applies a fractional full-pattern start at the same step (7/8)', async () => {
+    const prevMeter = engine.meter;
+    engine.meter = [7, 8]; // 14 steps per bar: a 0.25-bar start is step 3.5
+    try {
+      const laneA: PitchBendLaneEvent[] = [{ step: 0, value: 0.8 }];
+      const laneB: PitchBendLaneEvent[] = [{ step: 0, value: -0.8 }];
+      const channel = makeChannel({
+        pitchBendEvents: laneA,
+        notes: [
+          { id: 'sustained', pitch: 60, start: 0, duration: 8, velocity: 0.9 },
+          { id: 'b', pitch: 62, start: 3, duration: 1, velocity: 0.9 },
+        ],
+      });
+      const patterns: Pattern[] = [
+        { id: 'pat-1', name: 'A', color: '#f00', lengthSteps: 16 },
+        storedPattern('pat-2', [{ id: 'f', pitch: 72, start: 0, duration: 1, velocity: 0.9 }], laneB),
+      ];
+      const clips: PlaylistClip[] = [
+        patternClip({ id: 'clip-a', startBar: 0, lengthBars: 2, patternId: 'pat-1' }),
+        patternClip({
+          id: 'clip-full', startBar: 0.25, lengthBars: 1, patternId: 'pat-2',
+          patternScope: 'all', channelId: undefined,
+        }),
+      ];
+      const masterTrack = {
+        id: 0, name: 'Master', color: '#fff', volume: 1, pan: 0, mute: false, solo: false,
+        stereoWidth: 1, peakL: 0, peakR: 0, fxSlots: [],
+      } as unknown as MixerTrack;
+
+      (globalThis as any).OfflineAudioContext = FakeOfflineAudioContext;
+      engine.ctx = null;
+      engine.updateMixerTrack = () => undefined;
+      await engine.renderTimelineOffline(
+        [channel], clips, [masterTrack], 120, 2, 44100, false, 'song',
+        undefined, undefined, undefined, undefined, patterns,
+      );
+
+      assert.deepEqual(
+        playCalls.map(c => [c.pitch, c.initialBend]),
+        [[60, 0.8], [62, 0.8], [72, -0.8]],
+        'offline notes take the same onset bends as the live take, fractional start included',
+      );
+      assert.deepEqual(
+        bendCalls.map(b => b.value),
+        [0.8, -0.8, 0.8, 0],
+        'offline voices switch at the fractional start, fall back at the full-pattern clip\u2019s actual end (17.5), and centre past the song end (the render\u2019s 4 s minimum pads beyond bar 2 in 7/8)',
+      );
+      assert.equal(
+        bendCalls[1].time - bendCalls[0].time, 3.5 * STEP_SECONDS,
+        'the offline controller switch lands at step 3.5 exactly, as live (both times share the render lead-in offset)',
+      );
+      const fullNote = playCalls.find(c => c.pitch === 72);
+      const step3Note = playCalls.find(c => c.pitch === 62);
+      assert.ok(fullNote && step3Note, 'both parity notes rendered');
+      assert.equal(
+        fullNote.time - step3Note.time, 0.5 * STEP_SECONDS,
+        'the full-pattern note sounds half a step after the step-3 note, as live',
+      );
+    } finally {
+      engine.meter = prevMeter;
+    }
+  });
+
+  it('offline render schedules fractional-offset loop wraps identically to the live take', async () => {
+    const lane: PitchBendLaneEvent[] = [{ step: 0, value: 0.25 }, { step: 4, value: -0.5 }];
+    const channel = makeChannel({ notes: [] });
+    const patterns: Pattern[] = [
+      { id: 'pat-1', name: 'A', color: '#f00', lengthSteps: 16 },
+      storedPattern('pat-2', [{ id: 'w', pitch: 60, start: 0.5, duration: 1, velocity: 0.9 }], lane),
+    ];
+    const clips: PlaylistClip[] = [
+      patternClip({ id: 'clip-w', startBar: 0, lengthBars: 2, patternId: 'pat-2', offsetSteps: 0.5 }),
+    ];
+    const masterTrack = {
+      id: 0, name: 'Master', color: '#fff', volume: 1, pan: 0, mute: false, solo: false,
+      stereoWidth: 1, peakL: 0, peakR: 0, fxSlots: [],
+    } as unknown as MixerTrack;
+
+    (globalThis as any).OfflineAudioContext = FakeOfflineAudioContext;
+    engine.ctx = null;
+    engine.updateMixerTrack = () => undefined;
+    await engine.renderTimelineOffline(
+      [channel], clips, [masterTrack], 120, 2, 44100, false, 'song',
+      undefined, undefined, undefined, undefined, patterns,
+    );
+
+    assert.deepEqual(
+      playCalls.map(c => [c.pitch, c.initialBend]),
+      [[60, 0.25], [60, 0.25]],
+      'both offset-note passes start at the held value for their pattern position',
+    );
+    assert.deepEqual(
+      bendCalls.map(b => b.value),
+      [0.25, -0.5, 0.25, -0.5, 0.25],
+      'offline voices receive the same mid-step lane-event and wrap sequence as live (final wrap at step 31.5, clip still sounding)',
     );
   });
 

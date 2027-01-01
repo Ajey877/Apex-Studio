@@ -65,7 +65,7 @@ import {
   type SongLoopWrapEvent,
   type TransportStepMetadata,
 } from './transport';
-import { findPatternForClip, isFullPatternPlaylistClip, resolvePlaylistClipChannels, resolveClipChannelContent, withPatternChannelContent, pitchBendValueAt, pitchBendEventsInStepWindow, pitchBendClipPatternStep, resolvePitchBendController, type PitchBendControllerCandidate, type ResolvedPitchBendController } from '../state/patternContent';
+import { findPatternForClip, isFullPatternPlaylistClip, resolvePlaylistClipChannels, resolveClipChannelContent, withPatternChannelContent, pitchBendValueAt, pitchBendEventsInStepWindow, pitchBendClipPatternStep, pitchBendLaneChangesInWindow, resolvePitchBendController, type PitchBendControllerCandidate, type ResolvedPitchBendController } from '../state/patternContent';
 import {
   CHANNEL_FREEZE_MAX_SECONDS,
   CHANNEL_FREEZE_TAIL_SECONDS,
@@ -4876,16 +4876,52 @@ class AudioEngine {
   }
 
   /**
+   * Pitch-bend S3: every clip that may control `channel`'s bend lane at SOME
+   * position — pattern type, not clip-muted, not on a muted playlist lane,
+   * not an inactive take, and playing this channel — with its loop policy
+   * resolved. Position coverage is the caller's check. Channel audibility
+   * itself is also the caller's check (it gates note dispatch too).
+   */
+  private eligibleSongBendClips(channel: Channel, stepsBar: number) {
+    const eligible: Array<{
+      clip: PlaylistClip;
+      index: number;
+      clipStartStep: number;
+      clipEndStep: number;
+      loopLength: number;
+      offsetSteps: number;
+      lane: ResolvedPitchBendController['lane'];
+    }> = [];
+    this.activeClips.forEach((clip, index) => {
+      if (clip.type !== 'pattern' || clip.mute || this.isPlaylistLaneMuted(clip)
+        || this.isClipTakeInactive(clip)) return;
+      if (!Number.isFinite(clip.startBar) || !Number.isFinite(clip.lengthBars)) return;
+      const clipStartStep = clip.startBar * stepsBar;
+      const clipEndStep = clipStartStep + clip.lengthBars * stepsBar;
+      if (!Number.isFinite(clipStartStep) || !Number.isFinite(clipEndStep) || clipEndStep <= clipStartStep) return;
+      if (!resolvePlaylistClipChannels(this.activePatterns, clip, this.activeChannels).some(c => c.id === channel.id)) return;
+      eligible.push({
+        clip,
+        index,
+        clipStartStep,
+        clipEndStep,
+        loopLength: resolvePlaylistClipLoopLengthSteps(this.activePatterns, clip, channel, this.meter),
+        offsetSteps: clip.offsetSteps || 0,
+        lane: resolveClipChannelContent(this.activePatterns, clip, channel).pitchBendEvents,
+      });
+    });
+    return eligible;
+  }
+
+  /**
    * Pitch-bend S3: the Song-Mode bend controller for one channel at an
    * absolute song step, resolved by the shared pure `resolvePitchBendController`
-   * (greatest `startBar` wins, ties to the later input-array index). A clip is
-   * an eligible candidate only when it is audible at that position: pattern
-   * type, not clip-muted, not on a muted playlist lane, not an inactive take,
-   * covering the position, and playing this channel. Channel audibility
-   * itself is the caller's check (it gates note dispatch too). The returned
-   * details let the caller schedule the controller lane's fractional events
-   * inside the current step window and stop at the clip's end, where the next
-   * eligible controller (or centre) takes over from the following step.
+   * (greatest `startBar` wins, ties to the later input-array index). A clip
+   * controls only from its ACTUAL start (`globalStep >= clipStartStep`) until
+   * its actual end — for full-pattern clips this deliberately differs from
+   * the note-dispatch entry rule, which admits events overlapping the step
+   * window: evaluating a not-yet-started clip at the earlier boundary would
+   * read its loop tail through the fold and apply it before the clip begins.
    */
   private songPitchBendControllerAt(
     channel: Channel,
@@ -4904,35 +4940,79 @@ class AudioEngine {
       loopLength: number;
       offsetSteps: number;
     }>();
-    this.activeClips.forEach((clip, index) => {
-      if (clip.type !== 'pattern' || clip.mute || this.isPlaylistLaneMuted(clip)
-        || this.isClipTakeInactive(clip)) return;
-      if (!Number.isFinite(clip.startBar) || !Number.isFinite(clip.lengthBars)) return;
-      const clipStartStep = clip.startBar * stepsBar;
-      const clipEndStep = clipStartStep + clip.lengthBars * stepsBar;
-      if (!Number.isFinite(clipStartStep) || !Number.isFinite(clipEndStep) || clipEndStep <= clipStartStep) return;
-      // Mirror the note-dispatch entry rule per clip kind, so the controller
-      // is exactly the clips that may sound at this position.
-      const entered = isFullPatternPlaylistClip(clip)
-        ? globalStep + 1 > clipStartStep
-        : globalStep >= clipStartStep;
-      if (!entered || globalStep >= clipEndStep) return;
-      if (!resolvePlaylistClipChannels(this.activePatterns, clip, this.activeChannels).some(c => c.id === channel.id)) return;
-      const loopLength = resolvePlaylistClipLoopLengthSteps(this.activePatterns, clip, channel, this.meter);
-      const offsetSteps = clip.offsetSteps || 0;
+    for (const eligible of this.eligibleSongBendClips(channel, stepsBar)) {
+      if (globalStep < eligible.clipStartStep || globalStep >= eligible.clipEndStep) continue;
       candidates.push({
-        startBar: clip.startBar,
-        index,
+        startBar: eligible.clip.startBar,
+        index: eligible.index,
         active: true,
-        lane: resolveClipChannelContent(this.activePatterns, clip, channel).pitchBendEvents,
-        patternStep: pitchBendClipPatternStep(globalStep, clipStartStep, offsetSteps, loopLength),
+        lane: eligible.lane,
+        patternStep: pitchBendClipPatternStep(globalStep, eligible.clipStartStep, eligible.offsetSteps, eligible.loopLength),
       });
-      detailsByIndex.set(index, { clipStartStep, clipEndStep, loopLength, offsetSteps });
-    });
+      detailsByIndex.set(eligible.index, {
+        clipStartStep: eligible.clipStartStep,
+        clipEndStep: eligible.clipEndStep,
+        loopLength: eligible.loopLength,
+        offsetSteps: eligible.offsetSteps,
+      });
+    }
     const winner = resolvePitchBendController(candidates);
     if (!winner) return null;
     const details = detailsByIndex.get(winner.index);
     return details ? { ...winner, ...details } : null;
+  }
+
+  /**
+   * Pitch-bend S3 correction: schedule one channel's bend for the dispatched
+   * step window `[globalStep, globalStep + 1)`, honouring clip boundaries
+   * that fall fractionally INSIDE the window. The window is segmented at
+   * every eligible clip's actual start/end; each segment boundary evaluates
+   * its controller (a starting clip at its actual start, offset included; an
+   * ending clip falls back at its actual end), and inside a segment the
+   * controller lane's events and source-loop wraps are scheduled at their
+   * exact fractional times via `pitchBendLaneChangesInWindow`. Returns the
+   * controller in effect at the window start, for note-onset evaluation.
+   */
+  private scheduleSongPitchBendForStep(
+    channel: Channel,
+    now: number,
+    secondsPerStep: number,
+    stepsBar: number,
+    globalStep: number,
+  ): (ResolvedPitchBendController & {
+    clipStartStep: number;
+    clipEndStep: number;
+    loopLength: number;
+    offsetSteps: number;
+  }) | null {
+    const EPS = 1e-9;
+    const windowEnd = globalStep + 1;
+    const boundaries = [globalStep, windowEnd];
+    for (const eligible of this.eligibleSongBendClips(channel, stepsBar)) {
+      for (const pos of [eligible.clipStartStep, eligible.clipEndStep]) {
+        if (pos > globalStep + EPS && pos < windowEnd - EPS) boundaries.push(pos);
+      }
+    }
+    boundaries.sort((a, b) => a - b);
+    const segments = boundaries.filter((pos, i) => i === 0 || pos - boundaries[i - 1] > EPS);
+
+    let boundaryController: ReturnType<AudioEngine['songPitchBendControllerAt']> = null;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const segmentStart = segments[i];
+      const segmentEnd = segments[i + 1];
+      const controller = this.songPitchBendControllerAt(channel, segmentStart, stepsBar);
+      if (i === 0) boundaryController = controller;
+      this.applyPitchBendIfChanged(
+        channel.id, controller?.value ?? 0, now + (segmentStart - globalStep) * secondsPerStep);
+      if (!controller) continue;
+      for (const change of pitchBendLaneChangesInWindow(
+        controller.lane, controller.loopLength, controller.clipStartStep,
+        controller.offsetSteps, segmentStart, segmentEnd)) {
+        this.applyPitchBendIfChanged(
+          channel.id, change.value, now + (change.globalStep - globalStep) * secondsPerStep);
+      }
+    }
+    return boundaryController;
   }
 
   public stopChannelNote(channelId: string, pitch: number, midiChannel?: number): number {
@@ -9782,32 +9862,21 @@ class AudioEngine {
           );
         }
 
-        // Pitch-bend S3 (Song Mode): resolve each audible channel's controlling
-        // clip at this step through the shared pure resolver, retune sounding
-        // pattern voices when the controlling value changed (including the
-        // fall-back to the next eligible controller — or to centre when none
-        // remains — on the first step after a controller ends), and schedule
-        // the controller lane's fractional events inside this step at their
-        // exact times. Notes dispatched below still come from every audible
-        // clip (subordinate clips trigger), but each starts at the controlling
-        // lane's value at its own onset position.
+        // Pitch-bend S3 (Song Mode): schedule each audible channel's bend for
+        // this step window through the shared pure resolver — boundary value,
+        // fractional clip starts/ends inside the window (fallback at the
+        // actual end, new control from the actual start), and the controlling
+        // lane's fractional events and loop wraps at their exact times. Notes
+        // dispatched below still come from every audible clip (subordinate
+        // clips trigger), but each starts at the controlling lane's value at
+        // its own onset position.
         const songBendControllers = new Map<string, (ResolvedPitchBendController & {
           clipStartStep: number; clipEndStep: number; loopLength: number; offsetSteps: number;
         }) | null>();
         for (const channel of this.activeChannels) {
           if (!this.isChannelAudibleInTake(channel)) continue;
-          const controller = this.songPitchBendControllerAt(channel, currentGlobalStep, stepsBar);
-          songBendControllers.set(channel.id, controller);
-          this.applyPitchBendIfChanged(channel.id, controller?.value ?? 0, now);
-          if (controller && controller.lane.length > 0) {
-            for (const event of pitchBendEventsInStepWindow(controller.lane, controller.patternStep)) {
-              const eventGlobalStep = currentGlobalStep + (event.step - controller.patternStep);
-              if (eventGlobalStep < controller.clipEndStep) {
-                this.applyPitchBendIfChanged(
-                  channel.id, event.value, now + (event.step - controller.patternStep) * secondsPerStep);
-              }
-            }
-          }
+          songBendControllers.set(channel.id, this.scheduleSongPitchBendForStep(
+            channel, now, secondsPerStep, stepsBar, currentGlobalStep));
         }
         const songBendAtOnset = (channel: Channel, onsetGlobalStep: number): number | undefined => {
           const controller = onsetGlobalStep === currentGlobalStep
