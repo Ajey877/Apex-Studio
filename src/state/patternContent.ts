@@ -142,6 +142,102 @@ export const pitchBendValueAt = (
   return value;
 };
 
+/**
+ * Pitch-bend S3: lane events strictly inside one dispatched step window,
+ * `(fromStep, fromStep + windowSteps]` — the upper boundary is included so an
+ * event landing exactly on the next step boundary is scheduled by the window
+ * that ends there (and the following step's boundary evaluation then finds the
+ * value already applied). Expects a sanitized (sorted) lane, like
+ * `pitchBendValueAt`.
+ */
+export const pitchBendEventsInStepWindow = (
+  events: readonly PitchBendLaneEvent[] | undefined,
+  fromStep: number,
+  windowSteps = 1,
+): PitchBendLaneEvent[] => {
+  if (!events || events.length === 0 || !Number.isFinite(fromStep) || !Number.isFinite(windowSteps)) return [];
+  const toStep = fromStep + windowSteps;
+  return events.filter(event => event.step > fromStep && event.step <= toStep);
+};
+
+/**
+ * Pitch-bend S3: pattern-relative step of a clip at an absolute (song) step,
+ * under the clip's own loop policy — the same folding the scheduler uses for
+ * note triggering (`(global - clipStart + offset) mod loopLength`). A
+ * non-positive or non-finite loop length (no playable content) folds to
+ * step 0, where every lane reads its through-step-0 value. Fractional inputs
+ * keep their fraction, so a fractional note onset inside a step evaluates the
+ * lane at its exact pattern position.
+ */
+export const pitchBendClipPatternStep = (
+  globalStep: number,
+  clipStartStep: number,
+  offsetSteps: number | undefined,
+  loopLength: number,
+): number => {
+  if (!Number.isFinite(globalStep) || !Number.isFinite(clipStartStep)
+    || !Number.isFinite(loopLength) || loopLength <= 0) return 0;
+  const offset = Number.isFinite(offsetSteps) ? (offsetSteps as number) : 0;
+  const raw = globalStep - clipStartStep + offset;
+  return ((raw % loopLength) + loopLength) % loopLength;
+};
+
+/**
+ * Pitch-bend S3: one audible pattern clip's candidacy to control its channel's
+ * bend lane at a queried position. `patternStep` is already folded under the
+ * clip's loop policy by the caller (see `pitchBendClipPatternStep`); `lane` is
+ * the channel's bend lane inside the clip's pattern, resolved through
+ * `resolveClipChannelContent`.
+ */
+export interface PitchBendControllerCandidate {
+  readonly startBar: number;
+  readonly index: number;
+  readonly active: boolean;
+  readonly lane: readonly PitchBendLaneEvent[] | undefined;
+  readonly patternStep: number;
+}
+
+/** The winning candidate plus its step-hold value at its pattern step. */
+export interface ResolvedPitchBendController {
+  readonly index: number;
+  readonly startBar: number;
+  readonly patternStep: number;
+  readonly value: number;
+  readonly lane: readonly PitchBendLaneEvent[];
+}
+
+/**
+ * Pitch-bend S3 shared controller resolution (Song Mode): among the active,
+ * eligible clips on one DAW channel, the clip with the **greatest `startBar`**
+ * controls the channel bend lane; ties go to the **later input-array index**.
+ * This is the single resolver both live Song playback and the offline/export
+ * scheduler (which shares `triggerCurrentStep`) must use — subordinate clips
+ * still trigger their notes, they simply do not control the lane while a
+ * later-starting eligible clip is audible. Returns `null` when no candidate
+ * is active (the channel then holds centre).
+ */
+export const resolvePitchBendController = (
+  candidates: readonly PitchBendControllerCandidate[] | undefined,
+): ResolvedPitchBendController | null => {
+  let winner: PitchBendControllerCandidate | undefined;
+  for (const candidate of candidates ?? []) {
+    if (!candidate.active || !Number.isFinite(candidate.startBar)) continue;
+    if (!winner || candidate.startBar > winner.startBar
+      || (candidate.startBar === winner.startBar && candidate.index > winner.index)) {
+      winner = candidate;
+    }
+  }
+  if (!winner) return null;
+  const lane = winner.lane ?? EMPTY_CONTENT.pitchBendEvents;
+  return {
+    index: winner.index,
+    startBar: winner.startBar,
+    patternStep: winner.patternStep,
+    value: pitchBendValueAt(lane, winner.patternStep),
+    lane,
+  };
+};
+
 const emptySteps = (): boolean[] => new Array<boolean>(EMPTY_PATTERN_STEP_CELLS).fill(false);
 
 /** True when the pattern owns stored content (it is not sharing the live content). */

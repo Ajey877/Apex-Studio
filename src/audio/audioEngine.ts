@@ -65,7 +65,7 @@ import {
   type SongLoopWrapEvent,
   type TransportStepMetadata,
 } from './transport';
-import { findPatternForClip, isFullPatternPlaylistClip, resolvePlaylistClipChannels, resolveClipChannelContent, withPatternChannelContent } from '../state/patternContent';
+import { findPatternForClip, isFullPatternPlaylistClip, resolvePlaylistClipChannels, resolveClipChannelContent, withPatternChannelContent, pitchBendValueAt, pitchBendEventsInStepWindow, pitchBendClipPatternStep, resolvePitchBendController, type PitchBendControllerCandidate, type ResolvedPitchBendController } from '../state/patternContent';
 import {
   CHANNEL_FREEZE_MAX_SECONDS,
   CHANNEL_FREEZE_TAIL_SECONDS,
@@ -1122,6 +1122,15 @@ class AudioEngine {
    * everywhere `activeVoices` entries are removed.
    */
   private activeVoiceOrigins: Map<string, VoiceOrigin> = new Map();
+  /**
+   * Pitch-bend S3: last bend value scheduled per channel by the Pattern/Song
+   * controller, so a step whose value is unchanged schedules no redundant
+   * retune. Cleared at every transport boundary (`stopActivePlaybackAudio`:
+   * start/stop/pause/seek/song-end) and around offline renders, so entering
+   * or seeking into the middle of a song always evaluates the lane from the
+   * transport position instead of trusting a pre-seek value.
+   */
+  private pitchBendLastAppliedByChannel: Map<string, number> = new Map();
   /** Per-voice post-envelope channel volume trim so live `Channel.volume` and `channel_vol` automation modulate sustaining voices without double-scaling. */
   private activeVoiceChannelVolumes: Map<string, { channelId: string; baseVolume: number; gainNode: GainNode }> = new Map();
   /** Renderer handles currently participating in drum-pad choke groups. */
@@ -4849,6 +4858,83 @@ class AudioEngine {
     return applied;
   }
 
+  /**
+   * Pitch-bend S3: schedule a bend change on a channel's pattern voices at an
+   * explicit audio time, unless that exact value is already the last one
+   * scheduled for the channel in this take. The cache is only an optimisation
+   * against redundant retunes — the value itself always comes from the pure
+   * lane/controller evaluation at the transport position, and the cache is
+   * cleared at every transport boundary (see `pitchBendLastAppliedByChannel`).
+   * Voice-origin isolation is inherited from `applyVoicePitchBend`: only
+   * voices tagged `'pattern'` are ever reached from here.
+   */
+  private applyPitchBendIfChanged(channelId: string, value: number, time: number): void {
+    const bend = clampPitchBendValue(value);
+    if (this.pitchBendLastAppliedByChannel.get(channelId) === bend) return;
+    this.pitchBendLastAppliedByChannel.set(channelId, bend);
+    this.applyVoicePitchBend(channelId, bend, time);
+  }
+
+  /**
+   * Pitch-bend S3: the Song-Mode bend controller for one channel at an
+   * absolute song step, resolved by the shared pure `resolvePitchBendController`
+   * (greatest `startBar` wins, ties to the later input-array index). A clip is
+   * an eligible candidate only when it is audible at that position: pattern
+   * type, not clip-muted, not on a muted playlist lane, not an inactive take,
+   * covering the position, and playing this channel. Channel audibility
+   * itself is the caller's check (it gates note dispatch too). The returned
+   * details let the caller schedule the controller lane's fractional events
+   * inside the current step window and stop at the clip's end, where the next
+   * eligible controller (or centre) takes over from the following step.
+   */
+  private songPitchBendControllerAt(
+    channel: Channel,
+    globalStep: number,
+    stepsBar: number,
+  ): (ResolvedPitchBendController & {
+    clipStartStep: number;
+    clipEndStep: number;
+    loopLength: number;
+    offsetSteps: number;
+  }) | null {
+    const candidates: PitchBendControllerCandidate[] = [];
+    const detailsByIndex = new Map<number, {
+      clipStartStep: number;
+      clipEndStep: number;
+      loopLength: number;
+      offsetSteps: number;
+    }>();
+    this.activeClips.forEach((clip, index) => {
+      if (clip.type !== 'pattern' || clip.mute || this.isPlaylistLaneMuted(clip)
+        || this.isClipTakeInactive(clip)) return;
+      if (!Number.isFinite(clip.startBar) || !Number.isFinite(clip.lengthBars)) return;
+      const clipStartStep = clip.startBar * stepsBar;
+      const clipEndStep = clipStartStep + clip.lengthBars * stepsBar;
+      if (!Number.isFinite(clipStartStep) || !Number.isFinite(clipEndStep) || clipEndStep <= clipStartStep) return;
+      // Mirror the note-dispatch entry rule per clip kind, so the controller
+      // is exactly the clips that may sound at this position.
+      const entered = isFullPatternPlaylistClip(clip)
+        ? globalStep + 1 > clipStartStep
+        : globalStep >= clipStartStep;
+      if (!entered || globalStep >= clipEndStep) return;
+      if (!resolvePlaylistClipChannels(this.activePatterns, clip, this.activeChannels).some(c => c.id === channel.id)) return;
+      const loopLength = resolvePlaylistClipLoopLengthSteps(this.activePatterns, clip, channel, this.meter);
+      const offsetSteps = clip.offsetSteps || 0;
+      candidates.push({
+        startBar: clip.startBar,
+        index,
+        active: true,
+        lane: resolveClipChannelContent(this.activePatterns, clip, channel).pitchBendEvents,
+        patternStep: pitchBendClipPatternStep(globalStep, clipStartStep, offsetSteps, loopLength),
+      });
+      detailsByIndex.set(index, { clipStartStep, clipEndStep, loopLength, offsetSteps });
+    });
+    const winner = resolvePitchBendController(candidates);
+    if (!winner) return null;
+    const details = detailsByIndex.get(winner.index);
+    return details ? { ...winner, ...details } : null;
+  }
+
   public stopChannelNote(channelId: string, pitch: number, midiChannel?: number): number {
     if (this.shouldBlockLiveMutation()) return 0;
     if (!Number.isFinite(pitch)) return 0;
@@ -6145,6 +6231,9 @@ class AudioEngine {
           this.pendingSongLoopWrapPlans = new Map();
           this.pendingClipRetirements = [];
           this.wrapScheduledStartsByUnwrappedStep = new Map();
+          // Pitch-bend S3: an offline render is its own take; its first step
+          // must evaluate the lane from step 0, not inherit a live value.
+          this.pitchBendLastAppliedByChannel.clear();
           this.activeChannels = structuredClone(channels);
           this.activeClips = structuredClone(clips);
           // Song exports resolve pattern clips through the same stored pattern
@@ -6423,6 +6512,9 @@ class AudioEngine {
         this.pendingSongLoopWrapPlans = previous.pendingSongLoopWrapPlans;
         this.pendingClipRetirements = previous.pendingClipRetirements;
         this.wrapScheduledStartsByUnwrappedStep = previous.wrapScheduledStartsByUnwrappedStep;
+        // Pitch-bend S3: values scheduled by the render must not leak into the
+        // restored live take's next evaluation.
+        this.pitchBendLastAppliedByChannel.clear();
         this.isPlaying = previous.isPlaying;
         this.activeChannels = previous.activeChannels;
         this.activeClips = previous.activeClips;
@@ -8979,6 +9071,9 @@ class AudioEngine {
     }
     this.activeVoices.clear();
     this.activeVoiceOrigins.clear();
+    // Pitch-bend S3: a stopped/seeked take must re-evaluate its lane from the
+    // new transport position, never from a value scheduled before the boundary.
+    this.pitchBendLastAppliedByChannel.clear();
     this.activeVoiceChannelVolumes?.clear();
     this.activeDrumPadVoices.clear();
     // Phase 1J: clicks the transport scheduled inside its look-ahead window
@@ -9568,6 +9663,24 @@ class AudioEngine {
         this.activeChannels.forEach(channel => {
           if (!this.isChannelAudibleInTake(channel)) return;
 
+          // Pitch-bend S3 (Pattern Mode): the selected pattern's lane for this
+          // channel, evaluated at the current pattern step. Sounding pattern
+          // voices are retuned at the step boundary when the value changed,
+          // and lane events landing fractionally inside this step are
+          // scheduled at their exact audio times; notes triggered below start
+          // at the lane value of their own (possibly fractional) onset. The
+          // evaluation is purely a function of `currentStep`, so a loop wrap
+          // reads step zero and a seek into the middle reads that step.
+          const lane = channel.pitchBendEvents;
+          const stepBend = pitchBendValueAt(lane, this.currentStep);
+          this.applyPitchBendIfChanged(channel.id, stepBend, now);
+          for (const event of pitchBendEventsInStepWindow(lane, this.currentStep)) {
+            this.applyPitchBendIfChanged(
+              channel.id, event.value, now + (event.step - this.currentStep) * secondsPerStep);
+          }
+          const bendAtStep = (step: number): number | undefined =>
+            lane && lane.length > 0 ? pitchBendValueAt(lane, step) : undefined;
+
           // 1. Step sequencer trigger
           if (channel.steps && channel.steps[this.currentStep]) {
             const defaultPitch = channel.instrumentType === 'drumpad' ? 36 : 60;
@@ -9577,7 +9690,7 @@ class AudioEngine {
               start: this.currentStep,
               duration: 1,
               velocity: 0.9
-            }, now, safeBpm, undefined, 'pattern');
+            }, now, safeBpm, undefined, 'pattern', bendAtStep(this.currentStep));
           }
 
           // 2. Piano roll notes starting on this step
@@ -9585,7 +9698,7 @@ class AudioEngine {
             channel.notes.forEach(note => {
               const offsetSteps = noteOnsetOffsetSteps(note.start, this.currentStep);
               if (offsetSteps !== null) {
-                this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm, undefined, 'pattern');
+                this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm, undefined, 'pattern', bendAtStep(this.currentStep + offsetSteps));
               }
             });
           }
@@ -9669,6 +9782,40 @@ class AudioEngine {
           );
         }
 
+        // Pitch-bend S3 (Song Mode): resolve each audible channel's controlling
+        // clip at this step through the shared pure resolver, retune sounding
+        // pattern voices when the controlling value changed (including the
+        // fall-back to the next eligible controller — or to centre when none
+        // remains — on the first step after a controller ends), and schedule
+        // the controller lane's fractional events inside this step at their
+        // exact times. Notes dispatched below still come from every audible
+        // clip (subordinate clips trigger), but each starts at the controlling
+        // lane's value at its own onset position.
+        const songBendControllers = new Map<string, (ResolvedPitchBendController & {
+          clipStartStep: number; clipEndStep: number; loopLength: number; offsetSteps: number;
+        }) | null>();
+        for (const channel of this.activeChannels) {
+          if (!this.isChannelAudibleInTake(channel)) continue;
+          const controller = this.songPitchBendControllerAt(channel, currentGlobalStep, stepsBar);
+          songBendControllers.set(channel.id, controller);
+          this.applyPitchBendIfChanged(channel.id, controller?.value ?? 0, now);
+          if (controller && controller.lane.length > 0) {
+            for (const event of pitchBendEventsInStepWindow(controller.lane, controller.patternStep)) {
+              const eventGlobalStep = currentGlobalStep + (event.step - controller.patternStep);
+              if (eventGlobalStep < controller.clipEndStep) {
+                this.applyPitchBendIfChanged(
+                  channel.id, event.value, now + (event.step - controller.patternStep) * secondsPerStep);
+              }
+            }
+          }
+        }
+        const songBendAtOnset = (channel: Channel, onsetGlobalStep: number): number | undefined => {
+          const controller = onsetGlobalStep === currentGlobalStep
+            ? songBendControllers.get(channel.id)
+            : this.songPitchBendControllerAt(channel, onsetGlobalStep, stepsBar);
+          return controller && controller.lane.length > 0 ? controller.value : undefined;
+        };
+
         this.activeClips.forEach(clip => {
           if (clip.type === 'pattern') {
             if (clip.mute || this.isPlaylistLaneMuted(clip)) return;
@@ -9686,7 +9833,7 @@ class AudioEngine {
                 const loopLength = resolvePlaylistClipLoopLengthSteps(this.activePatterns, clip, channel, this.meter);
                 if (isFullPatternPlaylistClip(clip)) {
                   for (const event of fullPatternEventsInWindow(channel, content, clip, loopLength, stepsBar, currentGlobalStep, currentGlobalStep + 1)) {
-                    this.playNote(channel, event.note, now + (event.step - currentGlobalStep) * secondsPerStep, safeBpm, undefined, 'pattern');
+                    this.playNote(channel, event.note, now + (event.step - currentGlobalStep) * secondsPerStep, safeBpm, undefined, 'pattern', songBendAtOnset(channel, event.step));
                   }
                   continue;
                 }
@@ -9701,12 +9848,12 @@ class AudioEngine {
                     start: relStep,
                     duration: 1,
                     velocity: 0.9
-                  }, now, safeBpm, undefined, 'pattern');
+                  }, now, safeBpm, undefined, 'pattern', songBendAtOnset(channel, currentGlobalStep));
                 }
                 content.notes.forEach(note => {
                   const offsetSteps = noteOnsetOffsetSteps(note.start, relStep);
                   if (offsetSteps !== null) {
-                    this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm, undefined, 'pattern');
+                    this.playNote(channel, note, now + offsetSteps * secondsPerStep, safeBpm, undefined, 'pattern', songBendAtOnset(channel, currentGlobalStep + offsetSteps));
                   }
                 });
               }
