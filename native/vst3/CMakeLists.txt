@@ -137,6 +137,12 @@ if(APEX_BUILD_VST3_FIXTURE)
   add_executable(apex-vst3-editor-dpi-test editor-dpi-test.cpp)
   set_target_properties(apex-vst3-editor-dpi-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+  # Platform-independent regression test and benchmark for the shared
+  # production planar-audio Base64 decoder (audio-decoder.hpp). It includes
+  # the exact header host.cpp ships and needs neither the SDK nor a display.
+  add_executable(apex-vst3-audio-decoder-test tests/audio-decoder.test.cpp)
+  set_target_properties(apex-vst3-audio-decoder-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
   smtg_add_vst3plugin(apex-latency-vst3
     latency-fixture.cpp
     "${SDK_ROOT}/public.sdk/source/vst/vstsinglecomponenteffect.cpp"

@@ -40,6 +40,12 @@ jobs:
       - name: Native helper host/plugin timing split (C++)
         run: npm run test:native-timings-cpp
 
+      # Compiles and runs the regression/benchmark test for the shared
+      # production planar-audio Base64 decoder (audio-decoder.hpp) at -O2.
+      # The benchmark reports medians only; no timing threshold is asserted.
+      - name: Native planar-audio Base64 decoder (C++)
+        run: npm run test:native-decoder-cpp
+
       - name: TypeScript check
         run: npm run lint
 
