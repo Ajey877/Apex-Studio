@@ -31,6 +31,8 @@ const targets = [
   'apex-vst3-restart-flags-test', 'apex-latency-vst3',
   // Editor DPI sizing decisions, testable without a display (editor-dpi.hpp).
   'apex-vst3-editor-dpi-test',
+  // Shared production planar-audio Base64 decoder regression/benchmark test.
+  'apex-vst3-audio-decoder-test',
   // Test-only: stereo effect + genuine VSTGUI editor + controller-exposed
   // parameters, which no pinned SDK sample provides all of at once.
   'apex-acceptance-vst3-test',

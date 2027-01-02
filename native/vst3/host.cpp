@@ -16,6 +16,7 @@
 #include "pluginterfaces/base/keycodes.h"
 #include "component-handler.hpp"
 #include "protocol-channel.hpp"
+#include "audio-decoder.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,7 @@
 #endif
 
 using ApexVst3Host::HostComponentHandler;
+using ApexVst3Host::decodePlanarAudio;
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 using json = nlohmann::json;
@@ -119,36 +121,6 @@ json identity(const VST3::Hosting::ClassInfo& info) {
   return {{"classId", info.ID().toString()}, {"name", info.name()},
     {"vendor", info.vendor()}, {"version", info.version()}, {"categories", info.subCategories()}};
 }
-std::vector<float> decodePlanarAudio(const std::string& encoded, int frames) {
-  static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  require(encoded.size() <= 180000 && encoded.size() % 4 == 0, "Invalid or oversized VST3 audio block");
-  std::vector<unsigned char> bytes;
-  bytes.reserve(encoded.size() / 4 * 3);
-  for (size_t i = 0; i < encoded.size(); i += 4) {
-    uint32_t value = 0;
-    int padding = 0;
-    for (int j = 0; j < 4; ++j) {
-      const char c = encoded[i + j];
-      if (c == '=') { ++padding; value <<= 6; }
-      else {
-        require(padding == 0, "Invalid base64 audio padding");
-        const auto digit = alphabet.find(c);
-        require(digit != std::string::npos, "Invalid base64 audio data");
-        value = (value << 6) | static_cast<uint32_t>(digit);
-      }
-    }
-    require(padding <= 2 && (padding == 0 || i + 4 == encoded.size()), "Invalid base64 audio padding");
-    bytes.push_back(static_cast<unsigned char>((value >> 16) & 255));
-    if (padding < 2) bytes.push_back(static_cast<unsigned char>((value >> 8) & 255));
-    if (padding < 1) bytes.push_back(static_cast<unsigned char>(value & 255));
-  }
-  require(bytes.size() == static_cast<size_t>(frames) * 2 * sizeof(float), "VST3 audio block must contain planar stereo float32 samples");
-  std::vector<float> result(frames * 2);
-  std::memcpy(result.data(), bytes.data(), bytes.size());
-  for (float sample : result) require(std::isfinite(sample), "Non-finite VST3 input audio");
-  return result;
-}
-
 #ifdef _WIN32
 #include "editor-host.hpp"
 #endif
